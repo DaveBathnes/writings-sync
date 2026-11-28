@@ -1,0 +1,485 @@
+"""Guide users through setup and configure this repository's Actions secrets."""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import json
+import re
+import shutil
+import subprocess
+import sys
+import webbrowser
+from pathlib import Path
+from typing import Any
+
+
+MANAGED_SECRETS = frozenset(
+    {
+        "GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON",
+        "GOOGLE_DRIVE_FOLDER_ID",
+        "GOOGLE_DRIVE_DEVICE_FOLDER_LEVELS",
+        "GOOGLE_DRIVE_OUTPUT_DIR",
+        "RMAPI_CONFIG_YAML",
+        "RMAPI_DEVICE_TOKEN",
+        "RMAPI_USER_TOKEN",
+        "REMARKABLE_TOKEN_JSON",
+        "GEMINI_API_KEY",
+        "GEMINI_MODEL",
+        "RCLONE_CONFIG_CONTENT",
+        "OUTPUT_GOOGLE_DRIVE_REMOTE",
+        "OUTPUT_ONEDRIVE_REMOTE",
+        "OUTPUT_GITHUB_REPOSITORY",
+        "OUTPUT_GITHUB_TOKEN",
+    }
+)
+
+
+class SetupError(RuntimeError):
+    """Describe a setup problem in a way that is safe to show in the terminal."""
+
+
+def _run_captured(command: list[str]) -> str:
+    """Run a command quietly and return its stdout, hiding credential-bearing input."""
+    try:
+        result = subprocess.run(
+            command,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    except FileNotFoundError as error:
+        raise SetupError(f"Required command was not found: {command[0]}") from error
+    except subprocess.CalledProcessError as error:
+        details = error.stderr.strip() or error.stdout.strip()
+        message = f"Command failed: {command[0]}"
+        if details:
+            message += f" ({details})"
+        raise SetupError(message) from error
+    return result.stdout.strip()
+
+
+def _open_page(label: str, url: str, no_browser: bool) -> None:
+    """Open a provider page or print its address when browser launch is disabled."""
+    print(f"\n{label}: {url}")
+    if not no_browser:
+        webbrowser.open(url)
+
+
+def _read_secret_file(label: str) -> str:
+    """Read a non-empty UTF-8 credential file without displaying its contents."""
+    while True:
+        entered_path = input(f"Path to {label} (the contents will not be shown): ").strip()
+        path_text = entered_path.strip('"').strip("'")
+        if not path_text:
+            print("A file path is required.")
+            continue
+        path = Path(path_text).expanduser()
+        try:
+            contents = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as error:
+            print(f"Could not read that file: {error}")
+            continue
+        if not contents.strip():
+            print("That file is empty. Choose the credential file, not a folder.")
+            continue
+        return contents
+
+
+def _required_hidden_value(label: str) -> str:
+    """Prompt for a required token without echoing it to the terminal."""
+    while True:
+        value = getpass.getpass(f"{label} (input hidden): ").strip()
+        if value:
+            return value
+        print("A value is required.")
+
+
+def _yes_no(question: str, default: bool = True) -> bool:
+    """Ask a yes/no question and use the given answer when input is blank."""
+    choice_text = "Y/n" if default else "y/N"
+    while True:
+        response = input(f"{question} [{choice_text}]: ").strip().casefold()
+        if not response:
+            return default
+        if response in {"y", "yes"}:
+            return True
+        if response in {"n", "no"}:
+            return False
+        print("Enter y or n.")
+
+
+def _select_options(question: str, options: dict[str, str]) -> set[str]:
+    """Read comma-separated menu keys and return their canonical option values."""
+    menu = ", ".join(f"{key}={label}" for key, label in options.items())
+    while True:
+        answer = input(f"{question} ({menu}): ").strip().casefold()
+        selected = {part.strip() for part in answer.split(",") if part.strip()}
+        if selected and selected <= options.keys():
+            return {options[key] for key in selected}
+        print("Choose one or more valid options separated by commas.")
+
+
+def _ensure_github_cli() -> None:
+    """Verify GitHub CLI access and use its browser-based login when needed."""
+    if not shutil.which("gh"):
+        raise SetupError(
+            "Install GitHub CLI first (https://cli.github.com/), then run this script again."
+        )
+    status = subprocess.run(
+        ["gh", "auth", "status", "--hostname", "github.com"],
+        capture_output=True,
+        text=True,
+    )
+    if status.returncode == 0:
+        return
+    print("GitHub CLI is not logged in. Starting its browser-based login.")
+    try:
+        subprocess.run(
+            [
+                "gh",
+                "auth",
+                "login",
+                "--web",
+                "--git-protocol",
+                "https",
+                "--hostname",
+                "github.com",
+            ],
+            check=True,
+        )
+    except (FileNotFoundError, subprocess.CalledProcessError) as error:
+        raise SetupError("GitHub CLI login did not complete successfully.") from error
+
+
+def _processor_repository() -> str:
+    """Find the current GitHub repository selected by the local checkout."""
+    repository = _run_captured(
+        ["gh", "repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"]
+    )
+    if "/" not in repository:
+        raise SetupError(
+            "Run this script from a clone of your processor fork, with that fork as its "
+            "GitHub repository."
+        )
+    print(f"\nActions secrets will be changed in: {repository}")
+    if input("Type this repository name to confirm: ").strip() != repository:
+        raise SetupError("Repository confirmation did not match; no secrets were changed.")
+    return repository
+
+
+def _configure_google_drive(secrets: dict[str, str], no_browser: bool) -> None:
+    """Guide creation of a read-only Drive source and collect its credentials."""
+    _open_page(
+        "Create or select a Google Cloud project",
+        "https://console.cloud.google.com/projectcreate",
+        no_browser,
+    )
+    input("Create/select the project, then press Enter to continue.")
+    _open_page(
+        "Enable the Google Drive API for that project",
+        "https://console.cloud.google.com/apis/library/drive.googleapis.com",
+        no_browser,
+    )
+    input("Enable the API, then press Enter to continue.")
+    _open_page(
+        "Create a service account and JSON key",
+        "https://console.cloud.google.com/iam-admin/serviceaccounts",
+        no_browser,
+    )
+    input("Create the service account, download its JSON key, then press Enter.")
+
+    service_account_json = _read_secret_file("the downloaded service-account JSON key")
+    try:
+        service_account: Any = json.loads(service_account_json)
+    except json.JSONDecodeError as error:
+        raise SetupError("The selected service-account file is not valid JSON.") from error
+    if (
+        not isinstance(service_account, dict)
+        or service_account.get("type") != "service_account"
+        or not service_account.get("client_email")
+    ):
+        raise SetupError("The selected JSON does not look like a Google service-account key.")
+
+    print(
+        "\nShare the source folder with this service-account email as Viewer:\n"
+        f"{service_account['client_email']}"
+    )
+    input("After sharing the folder, press Enter to continue.")
+    folder_id = input("Google Drive source folder ID (the value after /folders/): ").strip()
+    if not folder_id:
+        raise SetupError("A Google Drive source folder ID is required.")
+    levels = (
+        input("Leading device-folder levels to ignore when matching copies [1]: ").strip()
+        or "1"
+    )
+    if not levels.isdecimal():
+        raise SetupError("Device-folder levels must be a non-negative whole number.")
+    output_dir = input("Google Drive archive folder name [GoogleDrive]: ").strip()
+    directory = Path(output_dir)
+    managed_directories = (Path("Raw"), Path("reMarkable"), Path("Markdown"))
+    if output_dir and (
+        directory.is_absolute()
+        or directory == Path(".")
+        or ".." in directory.parts
+        or any(
+            directory == managed
+            or directory in managed.parents
+            or managed in directory.parents
+            for managed in managed_directories
+        )
+    ):
+        raise SetupError("Choose a safe relative archive folder name, such as Boox.")
+
+    secrets["GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON"] = service_account_json
+    secrets["GOOGLE_DRIVE_FOLDER_ID"] = folder_id
+    secrets["GOOGLE_DRIVE_DEVICE_FOLDER_LEVELS"] = levels
+    if output_dir and output_dir != "GoogleDrive":
+        secrets["GOOGLE_DRIVE_OUTPUT_DIR"] = output_dir
+
+
+def _configure_remarkable(secrets: dict[str, str], no_browser: bool) -> None:
+    """Guide rmapi authentication and optionally collect the preferred renderer token."""
+    _open_page("rmapi authentication instructions", "https://github.com/ddvk/rmapi", no_browser)
+    _open_page(
+        "Get a reMarkable one-time device code",
+        "https://my.remarkable.com/device/desktop/connect",
+        no_browser,
+    )
+    if shutil.which("rmapi"):
+        print(
+            "rmapi will open its local cloud shell. If asked, enter the one-time code from the "
+            "browser page; when the shell is ready, type exit to return here."
+        )
+        subprocess.run(["rmapi"], check=True)
+    else:
+        print(
+            "Install rmapi using the project instructions, run `rmapi` once, enter the one-time "
+            "code, and type `exit` after the cloud shell opens. Its config is usually `.rmapi` "
+            "in your home folder."
+        )
+        input("After rmapi has authenticated and saved its config, press Enter to continue.")
+    print("Choose the rmapi config file (the default is `.rmapi` in your home folder).")
+    secrets["RMAPI_CONFIG_YAML"] = _read_secret_file("the local rmapi config file")
+    if _yes_no(
+        "Configure the plugin token for its preferred-quality PDF renderer?",
+        default=False,
+    ):
+        _open_page(
+            "Remarkable Sync for Obsidian setup",
+            "https://github.com/TimDommett/Remarkable-Sync---Obsidian-Plugin",
+            no_browser,
+        )
+        print(
+            "In Obsidian desktop, install and enable the plugin, authenticate in its settings, "
+            "then provide the generated token.json file (usually ~/.remarkable-sync/token.json)."
+        )
+        secrets["REMARKABLE_TOKEN_JSON"] = _read_secret_file("the plugin's token.json file")
+
+
+def _configure_gemini(secrets: dict[str, str], no_browser: bool) -> None:
+    """Collect a Gemini API key for transcribing new or changed PDFs."""
+    _open_page("Create a Gemini API key", "https://aistudio.google.com/apikey", no_browser)
+    secrets["GEMINI_API_KEY"] = _required_hidden_value("Gemini API key")
+
+
+def _rclone_configuration() -> tuple[set[str], str]:
+    """Run rclone setup and read its config and remote names without displaying credentials."""
+    if not shutil.which("rclone"):
+        raise SetupError(
+            "Install rclone first (https://rclone.org/install/), then rerun the wizard."
+        )
+    print(
+        "\nrclone config will now run. Create or edit the needed remote(s); "
+        "its OAuth flow may open a browser."
+    )
+    try:
+        subprocess.run(["rclone", "config"], check=True)
+    except (FileNotFoundError, subprocess.CalledProcessError) as error:
+        raise SetupError("rclone configuration did not complete successfully.") from error
+    remotes = _run_captured(["rclone", "listremotes"]).splitlines()
+    if not remotes:
+        raise SetupError("rclone has no remotes configured.")
+    print(f"Configured rclone remotes: {', '.join(remotes)}")
+    config_output = _run_captured(["rclone", "config", "file"])
+    config_path_text = config_output.splitlines()[-1].strip().strip('"')
+    path_prefix = "Configuration file is stored at:"
+    if config_path_text.startswith(path_prefix):
+        config_path_text = config_path_text[len(path_prefix) :].strip()
+    config_path = Path(config_path_text)
+    try:
+        content = config_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as error:
+        raise SetupError(
+            "Could not read the rclone configuration file reported by rclone."
+        ) from error
+    if not content.strip():
+        raise SetupError("The rclone configuration file is empty.")
+    return set(remotes), content
+
+
+def _rclone_config_for_remotes(config_content: str, remote_names: set[str]) -> str:
+    """Keep only selected remote sections before storing config in GitHub Actions."""
+    section_pattern = re.compile(r"^\s*\[([^\]]+)\]\s*(?:[#;].*)?(?:\r?\n)?$")
+    selected_lines: list[str] = []
+    current_remote = ""
+    found_remotes: set[str] = set()
+    for line in config_content.splitlines(keepends=True):
+        section = section_pattern.match(line)
+        if section:
+            current_remote = section.group(1).strip()
+            if current_remote in remote_names:
+                found_remotes.add(current_remote)
+        if current_remote in remote_names:
+            selected_lines.append(line)
+    missing_remotes = remote_names - found_remotes
+    if missing_remotes:
+        raise SetupError(
+            "Could not find selected rclone remote section(s): "
+            f"{', '.join(sorted(missing_remotes))}"
+        )
+    selected_config = "".join(selected_lines).strip()
+    if not selected_config:
+        raise SetupError("The selected rclone remotes have no configuration sections.")
+    return selected_config + "\n"
+
+
+def _ask_rclone_destination(label: str, remotes: set[str]) -> str:
+    """Prompt for a remote path and ensure it uses a configured rclone remote."""
+    while True:
+        destination = input(
+            f"{label} destination (for example gdrive:My writings or "
+            "onedrive:Documents/My writings): "
+        ).strip()
+        remote_name = destination.partition(":")[0] + ":"
+        if destination and remote_name in remotes:
+            return destination
+        print(
+            "Enter a path beginning with one of these configured remotes: "
+            f"{', '.join(sorted(remotes))}"
+        )
+
+
+def _configure_outputs(secrets: dict[str, str], no_browser: bool) -> None:
+    """Collect the selected cloud and/or private GitHub output destination settings."""
+    selected = _select_options(
+        "Choose at least one output destination",
+        {"g": "Google Drive", "o": "OneDrive", "h": "private GitHub repository"},
+    )
+    if "Google Drive" in selected or "OneDrive" in selected:
+        remotes, config_content = _rclone_configuration()
+        selected_remotes: set[str] = set()
+        if "Google Drive" in selected:
+            google_drive_remote = _ask_rclone_destination("Google Drive output", remotes)
+            secrets["OUTPUT_GOOGLE_DRIVE_REMOTE"] = google_drive_remote
+            selected_remotes.add(google_drive_remote.partition(":")[0])
+        if "OneDrive" in selected:
+            onedrive_remote = _ask_rclone_destination("OneDrive output", remotes)
+            secrets["OUTPUT_ONEDRIVE_REMOTE"] = onedrive_remote
+            selected_remotes.add(onedrive_remote.partition(":")[0])
+        secrets["RCLONE_CONFIG_CONTENT"] = _rclone_config_for_remotes(
+            config_content, selected_remotes
+        )
+
+    if "private GitHub repository" in selected:
+        print(
+            "Create the private output repository with an initial commit, such as a README, "
+            "so the sync can clone it."
+        )
+        _open_page("Create the private output repository", "https://github.com/new", no_browser)
+        output_repository = input("Private output repository (owner/repository): ").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", output_repository):
+            raise SetupError("Enter the output repository as owner/repository.")
+        _open_page(
+            "Create a fine-grained token for that repository",
+            "https://github.com/settings/personal-access-tokens/new",
+            no_browser,
+        )
+        print("Limit the token to that one repository and grant Contents: read and write.")
+        secrets["OUTPUT_GITHUB_REPOSITORY"] = output_repository
+        secrets["OUTPUT_GITHUB_TOKEN"] = _required_hidden_value("Fine-grained GitHub token")
+
+
+def _existing_github_secrets(repository: str) -> set[str]:
+    """Return only secret names for the target repository; values are never fetched."""
+    output = _run_captured(
+        ["gh", "secret", "list", "--repo", repository, "--json", "name", "--jq", ".[].name"]
+    )
+    return {name.strip() for name in output.splitlines() if name.strip()}
+
+
+def apply_secrets(repository: str, secrets: dict[str, str], existing: set[str]) -> bool:
+    """Preview, confirm, then update selected secrets and remove stale managed ones."""
+    unknown = set(secrets) - MANAGED_SECRETS
+    if unknown:
+        raise SetupError(
+            f"Refusing to manage unexpected secret names: {', '.join(sorted(unknown))}"
+        )
+    removed = sorted((existing & MANAGED_SECRETS) - set(secrets))
+    updated = sorted(secrets)
+    print(f"\nSecrets to set in {repository}: {', '.join(updated) if updated else '(none)'}")
+    print(f"Managed secrets to delete: {', '.join(removed) if removed else '(none)'}")
+    print("Secret values will not be printed or passed as command-line arguments.")
+    if input(f"Type APPLY to update {repository}: ").strip() != "APPLY":
+        print("Cancelled; no secrets were changed.")
+        return False
+
+    for name, value in secrets.items():
+        subprocess.run(
+            ["gh", "secret", "set", name, "--repo", repository],
+            input=value,
+            text=True,
+            check=True,
+        )
+        print(f"Set {name}.")
+    for name in removed:
+        subprocess.run(
+            ["gh", "secret", "delete", name, "--repo", repository],
+            check=True,
+        )
+        print(f"Removed unused managed secret {name}.")
+    return True
+
+
+def run_setup(no_browser: bool = False) -> bool:
+    """Collect the chosen configuration and apply it to the current processor fork."""
+    print(
+        "writings-sync setup. This wizard opens provider pages, but you create and authorize "
+        "credentials yourself. It does not save credentials in this checkout."
+    )
+    _ensure_github_cli()
+    repository = _processor_repository()
+    sources = _select_options(
+        "Choose at least one source",
+        {"g": "Google Drive PDFs", "r": "reMarkable cloud"},
+    )
+    secrets: dict[str, str] = {}
+    if "Google Drive PDFs" in sources:
+        _configure_google_drive(secrets, no_browser)
+    if "reMarkable cloud" in sources:
+        _configure_remarkable(secrets, no_browser)
+    _configure_gemini(secrets, no_browser)
+    _configure_outputs(secrets, no_browser)
+    existing = _existing_github_secrets(repository)
+    return apply_secrets(repository, secrets, existing)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Parse command-line options and report setup failures without exposing values."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="Print provider URLs instead of opening them automatically.",
+    )
+    arguments = parser.parse_args(argv)
+    try:
+        run_setup(no_browser=arguments.no_browser)
+    except (SetupError, OSError, subprocess.CalledProcessError) as error:
+        print(f"Setup stopped: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

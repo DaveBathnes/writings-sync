@@ -1,0 +1,25 @@
+# Local IDE and Python files
+.idea/
+.vscode/
+__pycache__/
+*.py[cod]
+
+# Credentials and local authentication files
+.env
+.env.*
+!.env.example
+.rmapi
+token.json
+*.token.json
+credentials*.json
+service-account*.json
+*.pem
+*.key
+
+# Personal notes and generated archive data
+Raw/
+GoogleDrive/
+Boox/
+reMarkable/
+Markdown/
+*.pdf

@@ -1,0 +1,288 @@
+"""Tests for restoring and publishing archive folders to configured destinations."""
+
+import base64
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from scripts.publish_outputs import publish_outputs, restore_outputs
+
+
+class OutputPublishingTests(unittest.TestCase):
+    """Verify output configuration and cloud/GitHub transfer behavior."""
+
+    def test_publishes_all_output_directories_to_each_configured_remote(self):
+        """Publish each existing output folder to both configured remotes."""
+        with tempfile.TemporaryDirectory() as temporary:
+            source_root = Path(temporary)
+            for directory in ("Raw", "reMarkable", "Markdown", "GoogleDrive"):
+                (source_root / directory).mkdir()
+
+            with (
+                patch("scripts.publish_outputs.shutil.which", return_value="rclone"),
+                patch("scripts.publish_outputs.subprocess.run") as run,
+            ):
+                count = publish_outputs(
+                    source_root,
+                    "gdrive:My writings",
+                    "onedrive:Documents/My writings",
+                    "[gdrive]\ntype = drive\n[onedrive]\ntype = onedrive\n",
+                )
+
+        self.assertEqual(count, 8)
+        destinations = [call.args[0][3] for call in run.call_args_list]
+        self.assertEqual(
+            destinations,
+            [
+                "gdrive:My writings/Raw",
+                "gdrive:My writings/reMarkable",
+                "gdrive:My writings/Markdown",
+                "gdrive:My writings/GoogleDrive",
+                "onedrive:Documents/My writings/Raw",
+                "onedrive:Documents/My writings/reMarkable",
+                "onedrive:Documents/My writings/Markdown",
+                "onedrive:Documents/My writings/GoogleDrive",
+            ],
+        )
+        self.assertTrue(all(call.kwargs["check"] for call in run.call_args_list))
+        self.assertTrue(
+            all(call.args[0][1] == "sync" for call in run.call_args_list)
+        )
+
+    def test_skips_output_directories_that_do_not_exist(self):
+        """Avoid invoking rclone for configured output folders absent locally."""
+        with tempfile.TemporaryDirectory() as temporary:
+            source_root = Path(temporary)
+            (source_root / "Raw").mkdir()
+            with (
+                patch("scripts.publish_outputs.shutil.which", return_value="rclone"),
+                patch("scripts.publish_outputs.subprocess.run") as run,
+            ):
+                count = publish_outputs(source_root, "gdrive:Writings", "", "config")
+
+        self.assertEqual(count, 1)
+        run.assert_called_once()
+
+    def test_publishes_google_drive_archive_to_custom_folder(self):
+        """Publish the Google Drive archive under its configured folder name."""
+        with tempfile.TemporaryDirectory() as temporary:
+            source_root = Path(temporary)
+            (source_root / "Boox").mkdir()
+            with (
+                patch("scripts.publish_outputs.shutil.which", return_value="rclone"),
+                patch("scripts.publish_outputs.subprocess.run") as run,
+            ):
+                count = publish_outputs(
+                    source_root,
+                    "gdrive:Writings",
+                    "",
+                    "config",
+                    google_drive_output_dir=Path("Boox"),
+                )
+
+        self.assertEqual(count, 1)
+        self.assertEqual(run.call_args.args[0][3], "gdrive:Writings/Boox")
+
+    def test_requires_an_output_destination(self):
+        """Reject publishing when neither supported output remote is configured."""
+        with self.assertRaisesRegex(RuntimeError, "OUTPUT_GOOGLE_DRIVE_REMOTE"):
+            publish_outputs(Path("."), "", "", "")
+
+    def test_requires_rclone_config_when_destination_is_configured(self):
+        """Reject configured destinations when rclone credentials are missing."""
+        with self.assertRaisesRegex(RuntimeError, "RCLONE_CONFIG_CONTENT"):
+            publish_outputs(Path("."), "gdrive:Writings", "", "")
+
+    def test_publishes_changes_to_private_github_repository(self):
+        """Commit managed output folders while retaining unrelated repository files."""
+        with tempfile.TemporaryDirectory() as temporary:
+            source_root = Path(temporary)
+            (source_root / "Raw").mkdir()
+            (source_root / "Raw" / "latest.pdf").write_text("source", encoding="utf-8")
+            (source_root / "Markdown").mkdir()
+            (source_root / "Markdown" / "new.md").write_text("new", encoding="utf-8")
+            repository_snapshot = {}
+            repository_paths = []
+
+            def run_git(command, **kwargs):
+                if command[1:3] == ["clone", "--depth=1"]:
+                    repository_path = Path(command[-1])
+                    repository_path.mkdir()
+                    repository_paths.append(repository_path)
+                    (repository_path / "README.md").write_text("keep", encoding="utf-8")
+                    (repository_path / "Markdown").mkdir()
+                    (repository_path / "Markdown" / "old.md").write_text(
+                        "retain", encoding="utf-8"
+                    )
+                if "push" in command:
+                    repository_path = repository_paths[0]
+                    repository_snapshot["readme"] = (repository_path / "README.md").read_text(
+                        encoding="utf-8"
+                    )
+                    repository_snapshot["old_note_exists"] = (
+                        repository_path / "Markdown" / "old.md"
+                    ).exists()
+                    repository_snapshot["new_note"] = (
+                        repository_path / "Markdown" / "new.md"
+                    ).read_text(encoding="utf-8")
+                    repository_snapshot["source_pdf"] = (
+                        repository_path / "Raw" / "latest.pdf"
+                    ).read_text(encoding="utf-8")
+                if "diff" in command:
+                    return subprocess.CompletedProcess(command, 1)
+                return subprocess.CompletedProcess(command, 0)
+
+            with (
+                patch("scripts.publish_outputs.shutil.which", return_value="git"),
+                patch("scripts.publish_outputs.subprocess.run", side_effect=run_git) as run,
+            ):
+                count = publish_outputs(
+                    source_root,
+                    "",
+                    "",
+                    "",
+                    github_repository="private-owner/private-writings",
+                    github_token="secret-token",
+                )
+
+        self.assertEqual(count, 2)
+        self.assertEqual(repository_snapshot["readme"], "keep")
+        self.assertFalse(repository_snapshot["old_note_exists"])
+        self.assertEqual(repository_snapshot["new_note"], "new")
+        self.assertEqual(repository_snapshot["source_pdf"], "source")
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertTrue(any("commit" in command for command in commands))
+        self.assertTrue(any("push" in command for command in commands))
+        self.assertTrue(
+            any("add" in command and "--all" in command for command in commands)
+        )
+        self.assertNotIn("secret-token", " ".join(" ".join(command) for command in commands))
+        expected_header = "AUTHORIZATION: basic " + base64.b64encode(
+            b"x-access-token:secret-token"
+        ).decode("ascii")
+        self.assertTrue(
+            all(call.kwargs["env"]["GIT_CONFIG_VALUE_0"] == expected_header for call in run.call_args_list)
+        )
+
+    def test_does_not_commit_unchanged_github_archive(self):
+        """Avoid commits and pushes when the managed files are already current."""
+        with tempfile.TemporaryDirectory() as temporary:
+            source_root = Path(temporary)
+            (source_root / "Markdown").mkdir()
+            (source_root / "Markdown" / "note.md").write_text("same", encoding="utf-8")
+
+            def run_git(command, **kwargs):
+                if command[1:3] == ["clone", "--depth=1"]:
+                    repository_path = Path(command[-1])
+                    repository_path.mkdir()
+                    (repository_path / "Markdown").mkdir()
+                    (repository_path / "Markdown" / "note.md").write_text(
+                        "same", encoding="utf-8"
+                    )
+                if "diff" in command:
+                    return subprocess.CompletedProcess(command, 0)
+                return subprocess.CompletedProcess(command, 0)
+
+            with (
+                patch("scripts.publish_outputs.shutil.which", return_value="git"),
+                patch("scripts.publish_outputs.subprocess.run", side_effect=run_git) as run,
+            ):
+                count = publish_outputs(
+                    source_root,
+                    "",
+                    "",
+                    "",
+                    github_repository="private-owner/private-writings",
+                    github_token="secret-token",
+                )
+
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(count, 1)
+        self.assertFalse(any("commit" in command or "push" in command for command in commands))
+
+    def test_restores_from_github_when_it_is_the_only_destination(self):
+        """Restore archive state from the private repository without requiring rclone."""
+        with tempfile.TemporaryDirectory() as temporary:
+            source_root = Path(temporary)
+
+            def run_git(command, **kwargs):
+                if command[1:3] == ["clone", "--depth=1"]:
+                    repository_path = Path(command[-1])
+                    (repository_path / "Raw").mkdir(parents=True)
+                    (repository_path / "Raw" / "note.pdf").write_text(
+                        "source", encoding="utf-8"
+                    )
+                    (repository_path / "Markdown").mkdir()
+                    (repository_path / "Markdown" / "note.md").write_text(
+                        "transcribed", encoding="utf-8"
+                    )
+                return subprocess.CompletedProcess(command, 0)
+
+            with (
+                patch("scripts.publish_outputs.shutil.which", return_value="git"),
+                patch("scripts.publish_outputs.subprocess.run", side_effect=run_git),
+            ):
+                count = restore_outputs(
+                    source_root,
+                    "",
+                    "",
+                    "",
+                    github_repository="private-owner/private-writings",
+                    github_token="secret-token",
+                )
+
+            self.assertEqual((source_root / "Raw" / "note.pdf").read_text(encoding="utf-8"), "source")
+            self.assertEqual(
+                (source_root / "Markdown" / "note.md").read_text(encoding="utf-8"),
+                "transcribed",
+            )
+
+        self.assertEqual(count, 2)
+
+    def test_requires_both_github_repository_and_token(self):
+        """Reject incomplete GitHub output credentials."""
+        with self.assertRaisesRegex(RuntimeError, "OUTPUT_GITHUB_REPOSITORY and OUTPUT_GITHUB_TOKEN"):
+            publish_outputs(
+                Path("."), "", "", "", github_repository="private-owner/private-writings"
+            )
+
+    def test_rejects_non_repository_github_target(self):
+        """Require GitHub output to be specified as owner/repository, not a URL."""
+        with patch("scripts.publish_outputs.shutil.which", return_value="git"):
+            with self.assertRaisesRegex(RuntimeError, "owner/repository"):
+                publish_outputs(
+                    Path("."),
+                    "",
+                    "",
+                    "",
+                    github_repository="https://github.com/private-owner/private-writings",
+                    github_token="secret-token",
+                )
+
+    def test_restores_prior_state_from_first_configured_output(self):
+        """Restore all archive folders from the first configured remote only."""
+        with tempfile.TemporaryDirectory() as temporary:
+            with (
+                patch("scripts.publish_outputs.shutil.which", return_value="rclone"),
+                patch("scripts.publish_outputs.subprocess.run") as run,
+            ):
+                count = restore_outputs(
+                    Path(temporary),
+                    "gdrive:Primary",
+                    "onedrive:Secondary",
+                    "config",
+                )
+
+        self.assertEqual(count, 4)
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(len(commands), 8)
+        self.assertEqual(commands[0], ["rclone", "mkdir", "gdrive:Primary/Raw"])
+        self.assertEqual(commands[1][:3], ["rclone", "copy", "gdrive:Primary/Raw"])
+        self.assertEqual(commands[6], ["rclone", "mkdir", "gdrive:Primary/GoogleDrive"])
+        self.assertTrue(all(call.kwargs["check"] for call in run.call_args_list))
+
+
+if __name__ == "__main__":
+    unittest.main()
