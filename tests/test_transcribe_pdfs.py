@@ -128,6 +128,52 @@ class TranscriptionFormattingTests(unittest.TestCase):
             self.assertTrue((output / "Google Drive" / "Today.md").is_file())
             transcriber.return_value.transcribe_page.assert_called_once()
 
+    def test_includes_typed_text_in_markdown_named_after_remarkable_document(self):
+        """Publish typed text from Remarks under the original document name."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            google_drive = root / "GoogleDrive"
+            google_drive.mkdir()
+            remarkable = root / "reMarkable"
+            pdf_path = remarkable / "Work" / "Weekly Notes.pdf"
+            pdf_path.parent.mkdir(parents=True)
+            pdf_path.write_bytes(b"PDF contents")
+            remarks = root / "remarks"
+            remarks_note = remarks / "Work" / "Weekly Notes _obsidian.md"
+            remarks_note.parent.mkdir(parents=True)
+            remarks_note.write_text(
+                "---\ntitle: Weekly Notes\n---\n\nTyped text from the device.",
+                encoding="utf-8",
+            )
+            output = root / "Markdown"
+
+            with (
+                patch(
+                    "scripts.transcribe_pdfs._render_pdf_pages",
+                    return_value=[root / "page.jpg"],
+                ),
+                patch("scripts.transcribe_pdfs.GeminiTranscriber") as transcriber,
+            ):
+                transcriber.return_value.transcribe_page.return_value = "Handwritten text."
+                processed = transcribe_pdf_sources(
+                    google_drive,
+                    remarkable,
+                    remarks,
+                    output,
+                    "test-api-key",
+                    "test-model",
+                    include_google_drive=False,
+                )
+
+            note_path = output / "reMarkable" / "Work" / "Weekly Notes.md"
+
+            self.assertEqual(processed, 1)
+            self.assertTrue(note_path.is_file())
+            note = note_path.read_text(encoding="utf-8")
+            self.assertIn("Typed text from the device.", note)
+            self.assertIn("Handwritten text.", note)
+            self.assertFalse((note_path.parent / "Weekly Notes _obsidian.md").exists())
+
     def test_skip_remarkable_leaves_that_source_unprocessed(self):
         """Allow Google Drive updates without losing temporary Remarks metadata."""
         with tempfile.TemporaryDirectory() as temporary:

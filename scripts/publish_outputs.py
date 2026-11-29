@@ -244,7 +244,7 @@ def publish_outputs(
                     subprocess.run(
                         [
                             "rclone",
-                            "sync",
+                            "copy",
                             str(source_path),
                             destination,
                             "--create-empty-src-dirs",

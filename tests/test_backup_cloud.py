@@ -48,7 +48,10 @@ class OutputPublishingTests(unittest.TestCase):
         )
         self.assertTrue(all(call.kwargs["check"] for call in run.call_args_list))
         self.assertTrue(
-            all(call.args[0][1] == "sync" for call in run.call_args_list)
+            all(call.args[0][1] == "copy" for call in run.call_args_list)
+        )
+        self.assertTrue(
+            all("--delete" not in call.args[0] for call in run.call_args_list)
         )
 
     def test_skips_output_directories_that_do_not_exist(self):

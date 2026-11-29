@@ -1,5 +1,6 @@
 """Tests for workflow configuration validation and phase flags."""
 
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,12 +10,54 @@ from scripts.run_pipeline import (
     RMAPI_REVISION,
     WorkflowConfigurationError,
     _prepare_rmapi,
+    _render_remarks,
     validate_configuration,
 )
 
 
 class PipelineConfigurationTests(unittest.TestCase):
     """Check valid source/output combinations and reject incomplete settings."""
+
+    def test_remarks_runs_the_image_tag_reported_by_docker_load(self):
+        """Use Nix's generated local image tag instead of assuming latest exists."""
+        with tempfile.TemporaryDirectory() as temporary:
+            runner_temp = Path(temporary)
+            input_directory = runner_temp / "remarks-input"
+            input_directory.mkdir()
+            (input_directory / "note.rmdoc").touch()
+            output_directory = runner_temp / "remarks-output"
+            loaded_image = "remarks-bin:jia2b0c8dl2jlvi5q85yw84a0"
+
+            def run(command, **kwargs):
+                if command[:2] == ["docker", "load"]:
+                    return subprocess.CompletedProcess(
+                        command,
+                        0,
+                        stdout=f"Loaded image: {loaded_image}\n",
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+            with (
+                patch("scripts.run_pipeline._runner_temp", return_value=runner_temp),
+                patch("scripts.run_pipeline._run_script"),
+                patch("scripts.run_pipeline._run", side_effect=run) as run_command,
+            ):
+                _render_remarks(input_directory, output_directory)
+
+            docker_run = next(
+                call.args[0]
+                for call in run_command.call_args_list
+                if call.args[0][:2] == ["docker", "run"]
+            )
+            docker_load = next(
+                call
+                for call in run_command.call_args_list
+                if call.args[0][:2] == ["docker", "load"]
+            )
+            self.assertEqual(docker_run[-3], loaded_image)
+            self.assertTrue(docker_load.kwargs["capture_output"])
+            self.assertTrue(docker_load.kwargs["text"])
 
     def test_rmapi_build_fetches_the_pinned_source_revision(self):
         """Keep the cloud-download tool reproducible across workflow runs."""

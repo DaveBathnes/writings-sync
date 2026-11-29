@@ -110,9 +110,22 @@ def _write_github_environment(values: Mapping[str, bool]) -> None:
             output.write(f"{name}={str(value).lower()}\n")
 
 
-def _run(command: list[str], cwd: Path = REPOSITORY_ROOT, env: dict[str, str] | None = None):
+def _run(
+    command: list[str],
+    cwd: Path = REPOSITORY_ROOT,
+    env: dict[str, str] | None = None,
+    capture_output: bool = False,
+    text: bool = False,
+):
     """Run a pipeline command from the repository and fail immediately on errors."""
-    return subprocess.run(command, cwd=cwd, env=env, check=True)
+    return subprocess.run(
+        command,
+        cwd=cwd,
+        env=env,
+        check=True,
+        capture_output=capture_output,
+        text=text,
+    )
 
 
 def _run_script(script: str, *arguments: str, capture_output: bool = False) -> str:
@@ -315,7 +328,22 @@ def _render_remarks(input_directory: Path, output_directory: Path) -> None:
         ["git", "-C", str(remarks_source), "checkout", REMARKS_REVISION]
     )
     _run(["nix", "build", ".#dockerBin"], cwd=remarks_source)
-    _run(["docker", "load", "--input", str(remarks_source / "result")])
+    load_result = _run(
+        ["docker", "load", "--input", str(remarks_source / "result")],
+        capture_output=True,
+        text=True,
+    )
+    image = next(
+        (
+            line.removeprefix("Loaded image: ")
+            for line in load_result.stdout.splitlines()
+            if line.startswith("Loaded image: remarks-bin:")
+        ),
+        None,
+    )
+    if image is None:
+        raise RuntimeError("Docker did not report loading the expected Remarks image.")
+    print(f"Loaded Remarks Docker image {image}.")
     _run(
         [
             "docker",
@@ -325,7 +353,7 @@ def _render_remarks(input_directory: Path, output_directory: Path) -> None:
             f"{input_directory}:/in",
             "--volume",
             f"{output_directory}:/out",
-            "remarks-bin:latest",
+            image,
             "/in",
             "/out",
         ]

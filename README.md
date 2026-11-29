@@ -47,7 +47,7 @@ Choose one or more destinations:
 - In interactive setup, when the wizard pauses before `rclone config`, press Enter only when you're ready. Create a new remote if needed: choose **New remote**, give it a name such as `gdrive`, select the storage type, and follow the prompts. Then enter the destination folder, such as `gdrive:My writings` or `onedrive:Documents/My writings`; spaces are fine. You can reuse an existing remote instead.
 - **Private GitHub repository:** create a separate private repository with an initial commit (for example, a README), then create a fine-grained token limited to that repository, with **Contents: read and write** permission. Enter it as `owner/my-writings`; the managed folders are stored at the repository root.
 
-The managed folders (`Raw`, `reMarkable`, `Markdown`, and your Google Drive archive folder) are placed inside each selected cloud folder, or at the root of the GitHub repository. Outputs are mirrored there. Moving or deleting a source note removes its old output too, so keep unrelated files outside the managed folders. The processor repository itself is read-only to the workflow; it does not store or publish your notes.
+The managed folders (`Raw`, `reMarkable`, `Markdown`, and your Google Drive archive folder) are placed inside each selected cloud output folder, or at the root of the GitHub output repository. Cloud publishing only adds and updates files; it never deletes files from Google Drive or OneDrive. If a source note is moved or deleted, its old cloud output can remain and may be removed manually if you want. Keep cloud output folders separate from source folders to avoid adding generated files to your sources. The GitHub output repository remains synchronized: removed files under its managed folders are removed there, while files outside those folders are retained. The processor repository itself is read-only to the workflow; it does not store or publish your notes.
 
 For rclone Google Drive remotes that use a service account, the setup wizard embeds the key in the Actions configuration so the workflow does not depend on a local credentials-file path. If an existing workflow reports that a `service_account_file` cannot be found, rerun the setup wizard with the same selections and apply the updated secrets.
 
@@ -55,7 +55,7 @@ For rclone Google Drive remotes that use a service account, the setup wizard emb
 
 New or changed PDFs are sent to Google's Gemini service for transcription. Unchanged files use their saved transcription, avoiding repeat AI requests. Review Google's terms before sending sensitive notes.
 
-Results include source archives, rendered reMarkable PDFs, and Markdown files with page breaks. The reMarkable folder structure is preserved. The Google Drive archive folder is `GoogleDrive` by default, or the name you selected in the wizard.
+Results include source archives, rendered reMarkable PDFs, and Markdown files using each original document name with a `.md` extension. reMarkable typed text is included when available, alongside the handwriting transcription and page breaks; the reMarkable folder structure is preserved. The Google Drive archive folder is `GoogleDrive` by default, or the name you selected in the wizard.
 
 ## Local checks
 

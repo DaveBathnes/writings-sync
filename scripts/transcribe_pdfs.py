@@ -153,10 +153,13 @@ def _load_native_markdown(remarks_dir: Path | None, pdf_path: Path) -> tuple[dic
     """Load matching Remarks Markdown and return its metadata and body if available."""
     if remarks_dir is None or not remarks_dir.is_dir():
         return {}, ""
+    pdf_stem = pdf_path.stem.casefold()
     candidates = sorted(
         path
-        for path in remarks_dir.rglob("*.md")
-        if path.stem.casefold() == pdf_path.stem.casefold()
+        for path in remarks_dir.rglob("*")
+        if path.is_file()
+        and path.suffix.casefold() == ".md"
+        and path.stem.casefold() in {pdf_stem, f"{pdf_stem} _obsidian"}
     )
     if not candidates:
         return {}, ""
