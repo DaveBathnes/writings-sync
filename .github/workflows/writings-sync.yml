@@ -66,7 +66,7 @@ jobs:
         run: python -m pip install --requirement requirements.txt
 
       - name: Install rclone for cloud output publication
-        if: env.RCLONE_CONFIGURED == 'true'
+        if: env.RCLONE_CONFIGURED == 'true' && (env.GITHUB_OUTPUT_CONFIGURED != 'true' || github.event_name == 'workflow_dispatch')
         run: sudo apt-get update && sudo apt-get install --no-install-recommends -y rclone
 
       - name: Restore and sync configured sources
@@ -84,6 +84,16 @@ jobs:
           REMARKABLE_DEFAULT_DEVICE: ${{ vars.REMARKABLE_DEFAULT_DEVICE }}
           REMARKABLE_DEVICE_MAP: ${{ vars.REMARKABLE_DEVICE_MAP }}
         run: python scripts/run_pipeline.py sync
+
+      - name: Restore Remarks Docker image
+        id: remarks-image-cache
+        if: env.REMARKABLE_RENDER_REQUIRED == 'true'
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/remarks-image.tar
+          # Bump fontconfig-v1 when the image build customization changes.
+          key: remarks-image-${{ runner.os }}-${{ runner.arch }}-2b0caff897bb0d6dda57f6dc1b0e2fb08f73f051-78cc855faf4382e44b781c23bf9f456b924ef0e2-fontconfig-v1
 
       - name: Set up Node.js for preferred reMarkable PDFs
         if: env.REMARKABLE_RENDER_REQUIRED == 'true' && env.REMARKABLE_TOKEN_CONFIGURED == 'true'
@@ -112,6 +122,14 @@ jobs:
           OUTPUT_GITHUB_TOKEN: ${{ secrets.OUTPUT_GITHUB_TOKEN }}
         run: python scripts/run_pipeline.py render
 
+      - name: Save Remarks Docker image
+        if: always() && env.REMARKS_IMAGE_CACHE_READY == 'true' && steps.remarks-image-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/remarks-image.tar
+          key: remarks-image-${{ runner.os }}-${{ runner.arch }}-2b0caff897bb0d6dda57f6dc1b0e2fb08f73f051-78cc855faf4382e44b781c23bf9f456b924ef0e2-fontconfig-v1
+
       - name: Transcribe changed documents with Gemini
         if: env.REMARKABLE_SOURCE_CHANGED == 'true' || env.GOOGLE_DRIVE_SOURCE_CHANGED == 'true'
         env:
@@ -121,6 +139,10 @@ jobs:
           OUTPUT_GITHUB_REPOSITORY: ${{ secrets.OUTPUT_GITHUB_REPOSITORY }}
           OUTPUT_GITHUB_TOKEN: ${{ secrets.OUTPUT_GITHUB_TOKEN }}
         run: python scripts/run_pipeline.py transcribe
+
+      - name: Install rclone for changed cloud outputs
+        if: env.RCLONE_CONFIGURED == 'true' && env.GITHUB_OUTPUT_CONFIGURED == 'true' && github.event_name != 'workflow_dispatch' && (env.REMARKABLE_SOURCE_CHANGED == 'true' || env.GOOGLE_DRIVE_SOURCE_CHANGED == 'true')
+        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y rclone
 
       - name: Publish updated outputs
         if: env.REMARKABLE_SOURCE_CHANGED == 'true' || env.GOOGLE_DRIVE_SOURCE_CHANGED == 'true' || github.event_name == 'workflow_dispatch'

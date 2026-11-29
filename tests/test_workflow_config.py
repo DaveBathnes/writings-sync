@@ -3,6 +3,8 @@
 import unittest
 from pathlib import Path
 
+import yaml
+
 
 class WorkflowConfigurationTests(unittest.TestCase):
     """Verify the workflow keeps note data out of repository commits."""
@@ -39,13 +41,25 @@ class WorkflowConfigurationTests(unittest.TestCase):
         self.assertIn("OUTPUT_GITHUB_REPOSITORY", workflow)
         self.assertIn("OUTPUT_GITHUB_TOKEN", workflow)
         self.assertIn("RCLONE_CONFIGURED", workflow)
+        self.assertIn("GITHUB_OUTPUT_CONFIGURED", workflow)
         self.assertIn("GOOGLE_DRIVE_FOLDER_ID", workflow)
         self.assertIn("RMAPI_CONFIG_YAML", workflow)
         self.assertIn('cron: "*/30 * * * *"', workflow)
         self.assertIn("group: writings-sync", workflow)
 
-    def test_nix_build_cache_runs_after_nix_setup_for_changed_remarkable_sources(self):
-        """Reuse renderer build outputs across changed-note workflow runs."""
+    def test_workflow_file_is_valid_yaml(self):
+        """Catch syntax mistakes before GitHub Actions tries to load the workflow."""
+        workflow = (
+            Path(__file__).parents[1]
+            / ".github"
+            / "workflows"
+            / "writings-sync.yml"
+        ).read_text(encoding="utf-8")
+
+        yaml.safe_load(workflow)
+
+    def test_remarks_image_cache_restores_before_render_and_saves_after_build(self):
+        """Reuse the built renderer image instead of invoking Nix each changed run."""
         workflow = (
             Path(__file__).parents[1]
             / ".github"
@@ -59,16 +73,42 @@ class WorkflowConfigurationTests(unittest.TestCase):
         cache_setup = workflow.index(
             "uses: DeterminateSystems/magic-nix-cache-action@"
         )
+        image_restore = workflow.index("uses: actions/cache/restore@v4")
+        image_save = workflow.index("uses: actions/cache/save@v4")
         render_notes = workflow.index("run: python scripts/run_pipeline.py render")
         transcribe_notes = workflow.index(
             "run: python scripts/run_pipeline.py transcribe"
         )
         publish_notes = workflow.index("run: python scripts/run_pipeline.py publish")
+        image_restore_step = workflow.split(
+            "      - name: Restore Remarks Docker image", maxsplit=1
+        )[1].split("      - name:", maxsplit=1)[0]
 
         self.assertLess(nix_setup, cache_setup)
         self.assertLess(cache_setup, render_notes)
+        self.assertLess(image_restore, render_notes)
+        self.assertLess(render_notes, image_save)
+        self.assertLess(image_save, transcribe_notes)
         self.assertLess(render_notes, transcribe_notes)
         self.assertLess(transcribe_notes, publish_notes)
+        self.assertEqual(
+            workflow.count("${{ runner.temp }}/remarks-image.tar"), 2
+        )
+        stable_cache_key = (
+            "remarks-image-${{ runner.os }}-${{ runner.arch }}-"
+            "2b0caff897bb0d6dda57f6dc1b0e2fb08f73f051-"
+            "78cc855faf4382e44b781c23bf9f456b924ef0e2-fontconfig-v1"
+        )
+        self.assertEqual(workflow.count(stable_cache_key), 2)
+        self.assertNotIn("hashFiles('scripts/run_pipeline.py')", workflow)
+        self.assertIn(
+            "if: always() && env.REMARKS_IMAGE_CACHE_READY == 'true' && "
+            "steps.remarks-image-cache.outputs.cache-hit != 'true'",
+            workflow,
+        )
+        self.assertIn("if: env.REMARKABLE_RENDER_REQUIRED == 'true'", image_restore_step)
+        self.assertIn("uses: actions/cache/restore@v4", image_restore_step)
+        self.assertIn("continue-on-error: true", image_restore_step)
         self.assertIn(
             "if: env.REMARKABLE_RENDER_REQUIRED == 'true'\n"
             "        uses: DeterminateSystems/magic-nix-cache-action@",
@@ -93,6 +133,27 @@ class WorkflowConfigurationTests(unittest.TestCase):
         self.assertIn("path: ${{ runner.temp }}/rmapi", workflow)
         self.assertIn("steps.rmapi-cache.outputs.cache-hit != 'true'", workflow)
         self.assertIn("FORCE_OUTPUT_PUBLISH", workflow)
+
+    def test_scheduled_github_noop_skips_rclone_install(self):
+        """Avoid apt package setup unless cloud bootstrap or publication needs it."""
+        workflow = (
+            Path(__file__).parents[1]
+            / ".github"
+            / "workflows"
+            / "writings-sync.yml"
+        ).read_text(encoding="utf-8")
+        install_steps = [
+            step
+            for step in workflow.split("      - name: ")[1:]
+            if step.startswith("Install rclone")
+        ]
+
+        self.assertEqual(len(install_steps), 2)
+        self.assertIn("github.event_name == 'workflow_dispatch'", install_steps[0])
+        self.assertIn("GITHUB_OUTPUT_CONFIGURED != 'true'", install_steps[0])
+        self.assertIn("github.event_name != 'workflow_dispatch'", install_steps[1])
+        self.assertIn("REMARKABLE_SOURCE_CHANGED == 'true'", install_steps[1])
+        self.assertIn("GOOGLE_DRIVE_SOURCE_CHANGED == 'true'", install_steps[1])
 
     def test_render_stage_has_credentials_to_publish_its_checkpoint(self):
         """Keep the early render checkpoint connected to configured output targets."""

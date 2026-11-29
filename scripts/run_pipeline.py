@@ -178,6 +178,7 @@ def validate_configuration(environment: Mapping[str, str]) -> dict[str, bool]:
         "GOOGLE_DRIVE_ENABLED": google_drive_enabled,
         "REMARKABLE_ENABLED": remarkable_enabled,
         "RCLONE_CONFIGURED": bool(rclone_configured),
+        "GITHUB_OUTPUT_CONFIGURED": bool(github_repository),
         "REMARKABLE_TOKEN_CONFIGURED": bool(
             environment.get("REMARKABLE_TOKEN_JSON", "").strip()
         ),
@@ -285,6 +286,26 @@ def _configure_remarks_fontconfig(source_directory: Path) -> None:
     flake_path.write_text(flake, encoding="utf-8")
 
 
+def _load_remarks_image(image_archive: Path) -> str:
+    """Load a saved Remarks image and return the tag reported by Docker."""
+    load_result = _run(
+        ["docker", "load", "--input", str(image_archive)],
+        capture_output=True,
+        text=True,
+    )
+    image = next(
+        (
+            line.removeprefix("Loaded image: ")
+            for line in load_result.stdout.splitlines()
+            if line.startswith("Loaded image: remarks-bin:")
+        ),
+        None,
+    )
+    if image is None:
+        raise RuntimeError("Docker did not report loading the expected Remarks image.")
+    return image
+
+
 def _run(
     command: list[str],
     cwd: Path = REPOSITORY_ROOT,
@@ -380,45 +401,25 @@ def _prepare_rmapi() -> tuple[Path, Path]:
 
 
 def _sync_remarkable(executable: Path, config_file: Path) -> bool:
-    """Download reMarkable data to a staging directory and refresh its archive safely."""
-    runner_temp = _runner_temp()
-    download_directory = Path(
-        tempfile.mkdtemp(prefix="raw-remarkable-", dir=runner_temp)
-    )
+    """Incrementally update the restored raw archive with reMarkable changes."""
+    archive_root = REPOSITORY_ROOT / "Raw"
+    archive_root.mkdir(parents=True, exist_ok=True)
+    destination = archive_root / "reMarkable"
+    destination.mkdir(parents=True, exist_ok=True)
     environment = os.environ.copy()
     environment["RMAPI_CONFIG"] = str(config_file)
-    try:
-        _run(
-            [
-                str(executable),
-                "-ni",
-                "mget",
-                "-o",
-                str(download_directory),
-                "-i",
-                "/",
-            ],
-            env=environment,
-        )
-        archive_root = REPOSITORY_ROOT / "Raw"
-        archive_root.mkdir(parents=True, exist_ok=True)
-        destination = archive_root / "reMarkable"
-        previous = archive_root / ".reMarkable-previous"
-        if previous.exists():
-            shutil.rmtree(previous)
-        if destination.exists():
-            destination.rename(previous)
-        try:
-            shutil.move(str(download_directory), str(destination))
-        except OSError:
-            if previous.exists() and not destination.exists():
-                previous.rename(destination)
-            raise
-        if previous.exists():
-            shutil.rmtree(previous)
-    finally:
-        if download_directory.exists():
-            shutil.rmtree(download_directory)
+    _run(
+        [
+            str(executable),
+            "-ni",
+            "mget",
+            "-o",
+            str(destination),
+            "-i",
+            "/",
+        ],
+        env=environment,
+    )
 
     changed = (
         _run_script(
@@ -579,49 +580,57 @@ def _render_remarks(input_directory: Path, output_directory: Path) -> None:
         input_directory, document_input_root
     )
 
-    remarks_source = _runner_temp() / "remarks-source"
-    if remarks_source.exists():
-        shutil.rmtree(remarks_source)
-    _run(
-        [
-            "git",
-            "clone",
-            "--filter=blob:none",
-            REMARKS_REPOSITORY,
-            str(remarks_source),
-        ]
-    )
-    _run(
-        ["git", "-C", str(remarks_source), "checkout", REMARKS_REVISION]
-    )
-    _configure_remarks_fontconfig(remarks_source)
-    _run(
-        [
-            "nix",
-            "build",
-            "--override-input",
-            "nixpkgs",
-            f"github:NixOS/nixpkgs/{REMARKS_NIXPKGS_REVISION}",
-            ".#dockerBin",
-        ],
-        cwd=remarks_source,
-    )
-    load_result = _run(
-        ["docker", "load", "--input", str(remarks_source / "result")],
-        capture_output=True,
-        text=True,
-    )
-    image = next(
-        (
-            line.removeprefix("Loaded image: ")
-            for line in load_result.stdout.splitlines()
-            if line.startswith("Loaded image: remarks-bin:")
-        ),
-        None,
-    )
+    image_archive = _runner_temp() / "remarks-image.tar"
+    image = None
+    if image_archive.is_file():
+        try:
+            image = _load_remarks_image(image_archive)
+            print(f"Loaded cached Remarks Docker image {image}.")
+        except (subprocess.CalledProcessError, RuntimeError) as error:
+            print(
+                f"Warning: cached Remarks image could not be loaded ({error}); rebuilding."
+            )
+            image_archive.unlink(missing_ok=True)
+
     if image is None:
-        raise RuntimeError("Docker did not report loading the expected Remarks image.")
-    print(f"Loaded Remarks Docker image {image}.")
+        remarks_source = _runner_temp() / "remarks-source"
+        if remarks_source.exists():
+            shutil.rmtree(remarks_source)
+        _run(
+            [
+                "git",
+                "clone",
+                "--filter=blob:none",
+                REMARKS_REPOSITORY,
+                str(remarks_source),
+            ]
+        )
+        _run(
+            ["git", "-C", str(remarks_source), "checkout", REMARKS_REVISION]
+        )
+        _configure_remarks_fontconfig(remarks_source)
+        _run(
+            [
+                "nix",
+                "build",
+                "--override-input",
+                "nixpkgs",
+                f"github:NixOS/nixpkgs/{REMARKS_NIXPKGS_REVISION}",
+                ".#dockerBin",
+            ],
+            cwd=remarks_source,
+        )
+        image = _load_remarks_image(remarks_source / "result")
+        try:
+            _run(["docker", "save", "--output", str(image_archive), image])
+        except subprocess.CalledProcessError as error:
+            print(
+                f"Warning: could not save the Remarks image for later runs ({error}).",
+                file=sys.stderr,
+            )
+        else:
+            _write_github_environment({"REMARKS_IMAGE_CACHE_READY": True})
+        print(f"Loaded Remarks Docker image {image}.")
     inspect_result = _run(
         [
             "docker",

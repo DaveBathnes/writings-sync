@@ -323,9 +323,14 @@ def restore_outputs(
 ) -> int:
     """Restore from GitHub first, using a cloud destination to fill missing folders."""
     destinations = _configured_destinations(google_drive_remote, onedrive_remote)
-    github_repository = _validate_outputs(
-        destinations, config_content, github_repository, github_token
+    github_repository = _validate_github_configuration(
+        github_repository, github_token
     )
+    if not destinations and not github_repository:
+        raise RuntimeError(
+            "Set an output destination: OUTPUT_GOOGLE_DRIVE_REMOTE, "
+            "OUTPUT_ONEDRIVE_REMOTE, or OUTPUT_GITHUB_REPOSITORY."
+        )
     output_directories = _output_directories(google_drive_output_dir)
     copied = 0
     github_directories: set[Path] = set()
@@ -350,12 +355,30 @@ def restore_outputs(
     if not destinations:
         return copied
 
+    missing_directories = [
+        directory
+        for directory in output_directories
+        if directory not in github_directories
+    ]
+    if not missing_directories:
+        return copied
+
+    if github_repository and not shutil.which("rclone"):
+        print(
+            "Warning: rclone is not installed; cloud restore is skipped because "
+            "the GitHub archive is the primary checkpoint. Run the workflow "
+            "manually to bootstrap missing folders from cloud storage.",
+            file=sys.stderr,
+        )
+        return copied
+
+    github_repository = _validate_outputs(
+        destinations, config_content, github_repository, github_token
+    )
     provider, remote = destinations[0]
     temporary_directory, environment = _rclone_environment(config_content)
     try:
-        for output_directory in output_directories:
-            if output_directory in github_directories:
-                continue
+        for output_directory in missing_directories:
             remote_path = f"{remote.rstrip('/')}/{output_directory.as_posix()}"
             local_path = source_root / output_directory
             local_path.mkdir(parents=True, exist_ok=True)

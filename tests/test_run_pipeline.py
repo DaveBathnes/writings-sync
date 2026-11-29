@@ -16,6 +16,7 @@ from scripts.run_pipeline import (
     _prepare_rmapi,
     _render_remarks,
     _remarkable_device_settings,
+    _sync_remarkable,
     process_and_publish,
     render_changed_sources,
     sync_sources,
@@ -81,6 +82,11 @@ class PipelineConfigurationTests(unittest.TestCase):
                 for call in run_command.call_args_list
                 if call.args[0][:2] == ["docker", "load"]
             )
+            docker_save = next(
+                call
+                for call in run_command.call_args_list
+                if call.args[0][:2] == ["docker", "save"]
+            )
             nix_build = next(
                 call
                 for call in run_command.call_args_list
@@ -100,6 +106,9 @@ class PipelineConfigurationTests(unittest.TestCase):
             self.assertIn("XDG_CACHE_HOME=/tmp/.cache", docker_run)
             self.assertTrue(docker_load.kwargs["capture_output"])
             self.assertTrue(docker_load.kwargs["text"])
+            self.assertEqual(docker_save.args[0][0:2], ["docker", "save"])
+            self.assertIn(str(runner_temp / "remarks-image.tar"), docker_save.args[0])
+            self.assertIn(loaded_image, docker_save.args[0])
             self.assertEqual(
                 nix_build.args[0],
                 [
@@ -111,6 +120,55 @@ class PipelineConfigurationTests(unittest.TestCase):
                     ".#dockerBin",
                 ],
             )
+
+    def test_cached_remarks_image_skips_clone_and_nix_build(self):
+        """Use the restored image archive instead of rebuilding Remarks."""
+        with tempfile.TemporaryDirectory() as temporary:
+            runner_temp = Path(temporary)
+            input_directory = runner_temp / "remarks-input"
+            input_directory.mkdir()
+            (input_directory / "note.rmdoc").touch()
+            (input_directory / "note.metadata").touch()
+            output_directory = runner_temp / "remarks-output"
+            image_archive = runner_temp / "remarks-image.tar"
+            image_archive.write_bytes(b"cached docker image")
+            cached_image = "remarks-bin:cached"
+
+            def run(command, **kwargs):
+                if command[:2] == ["docker", "load"]:
+                    return subprocess.CompletedProcess(
+                        command,
+                        0,
+                        stdout=f"Loaded image: {cached_image}\n",
+                        stderr="",
+                    )
+                if command[:2] == ["docker", "inspect"]:
+                    return subprocess.CompletedProcess(
+                        command,
+                        0,
+                        stdout='["/nix/store/test-remarks-env/bin/remarks"]',
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+            with (
+                patch("scripts.run_pipeline._runner_temp", return_value=runner_temp),
+                patch("scripts.run_pipeline.REPOSITORY_ROOT", runner_temp),
+                patch("scripts.run_pipeline._configure_remarks_fontconfig") as configure,
+                patch("scripts.run_pipeline._run_script"),
+                patch("scripts.run_pipeline._run", side_effect=run) as run_command,
+            ):
+                _render_remarks(input_directory, output_directory)
+
+            commands = [call.args[0] for call in run_command.call_args_list]
+            self.assertTrue(any(command[:2] == ["docker", "run"] for command in commands))
+            self.assertFalse(any(command[0] == "nix" for command in commands))
+            self.assertFalse(any(command[:2] == ["git", "clone"] for command in commands))
+            self.assertEqual(
+                next(command for command in commands if command[:2] == ["docker", "load"]),
+                ["docker", "load", "--input", str(image_archive)],
+            )
+            configure.assert_not_called()
 
     def test_remarks_runs_each_document_with_an_isolated_input_root(self):
         """Prevent Remarks from indexing one document against another's pages."""
@@ -783,6 +841,59 @@ class PipelineConfigurationTests(unittest.TestCase):
                 "devicetoken: persistent-device-token\n",
             )
 
+    def test_remarkable_sync_reuses_restored_files_for_incremental_mget(self):
+        """Give rmapi its prior snapshot so mget -i can skip unchanged exports."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            destination = root / "Raw" / "reMarkable"
+            destination.mkdir(parents=True)
+            existing_document = destination / "existing.rmdoc"
+            existing_document.write_bytes(b"previously restored export")
+            config_file = root / "rmapi-config"
+            config_file.write_text("device token", encoding="utf-8")
+
+            with (
+                patch("scripts.run_pipeline.REPOSITORY_ROOT", root),
+                patch("scripts.run_pipeline._run") as run_rmapi,
+                patch("scripts.run_pipeline._run_script", return_value="false") as hash_source,
+            ):
+                changed = _sync_remarkable(Path("rmapi"), config_file)
+                self.assertTrue(existing_document.is_file())
+
+        self.assertFalse(changed)
+        command = run_rmapi.call_args.args[0]
+        self.assertIn("-ni", command)
+        self.assertIn("-i", command)
+        self.assertEqual(command[command.index("-o") + 1], str(destination))
+        self.assertEqual(run_rmapi.call_args.kwargs["env"]["RMAPI_CONFIG"], str(config_file))
+        hash_source.assert_called_once_with(
+            "remarkable_source_hash.py",
+            "Raw/reMarkable",
+            "Raw/.remarkable-source-state.json",
+            capture_output=True,
+        )
+
+    def test_failed_incremental_remarkable_sync_keeps_snapshot_for_retry(self):
+        """Keep the old and any completed downloads in place when mget fails."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            destination = root / "Raw" / "reMarkable"
+            destination.mkdir(parents=True)
+            existing_document = destination / "existing.rmdoc"
+            existing_document.write_bytes(b"previously restored export")
+            failure = subprocess.CalledProcessError(1, ["rmapi", "mget"])
+
+            with (
+                patch("scripts.run_pipeline.REPOSITORY_ROOT", root),
+                patch("scripts.run_pipeline._run", side_effect=failure),
+                patch("scripts.run_pipeline._run_script") as hash_source,
+                self.assertRaises(subprocess.CalledProcessError),
+            ):
+                _sync_remarkable(Path("rmapi"), root / "rmapi-config")
+                self.assertTrue(existing_document.is_file())
+
+        hash_source.assert_not_called()
+
     def test_rmapi_config_drops_a_cached_short_lived_user_token(self):
         """Renew session credentials even when an existing config contains one."""
         with tempfile.TemporaryDirectory() as temporary:
@@ -821,6 +932,7 @@ class PipelineConfigurationTests(unittest.TestCase):
         self.assertTrue(flags["GOOGLE_DRIVE_ENABLED"])
         self.assertFalse(flags["REMARKABLE_ENABLED"])
         self.assertTrue(flags["RCLONE_CONFIGURED"])
+        self.assertFalse(flags["GITHUB_OUTPUT_CONFIGURED"])
         self.assertFalse(flags["REMARKABLE_TOKEN_CONFIGURED"])
         self.assertFalse(flags["REMARKABLE_SOURCE_CHANGED"])
 
@@ -838,6 +950,7 @@ class PipelineConfigurationTests(unittest.TestCase):
         self.assertFalse(flags["GOOGLE_DRIVE_ENABLED"])
         self.assertTrue(flags["REMARKABLE_ENABLED"])
         self.assertFalse(flags["RCLONE_CONFIGURED"])
+        self.assertTrue(flags["GITHUB_OUTPUT_CONFIGURED"])
         self.assertTrue(flags["REMARKABLE_TOKEN_CONFIGURED"])
 
     def test_google_drive_source_requires_both_credentials(self):

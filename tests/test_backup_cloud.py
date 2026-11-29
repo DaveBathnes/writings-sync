@@ -486,6 +486,68 @@ class OutputPublishingTests(unittest.TestCase):
 
         self.assertEqual(count, 2)
 
+    def test_complete_github_restore_does_not_require_rclone(self):
+        """Skip cloud tooling when GitHub already has every managed folder."""
+        with tempfile.TemporaryDirectory() as temporary:
+            source_root = Path(temporary)
+
+            def run_git(command, **kwargs):
+                if command[1:3] == ["clone", "--depth=1"]:
+                    repository_path = Path(command[-1])
+                    for directory in ("Raw", "reMarkable", "Markdown", "GoogleDrive"):
+                        (repository_path / directory).mkdir(parents=True)
+                return subprocess.CompletedProcess(command, 0)
+
+            def find_program(name):
+                return "git" if name == "git" else None
+
+            with (
+                patch("scripts.publish_outputs.shutil.which", side_effect=find_program),
+                patch("scripts.publish_outputs.subprocess.run", side_effect=run_git),
+            ):
+                count = restore_outputs(
+                    source_root,
+                    "gdrive:Writings",
+                    "",
+                    "[gdrive]\ntype = drive\n",
+                    github_repository="private-owner/private-writings",
+                    github_token="secret-token",
+                )
+                self.assertTrue((source_root / "Raw").is_dir())
+                self.assertTrue((source_root / "Markdown").is_dir())
+
+        self.assertEqual(count, 4)
+
+    def test_missing_github_folders_do_not_block_without_rclone(self):
+        """Keep the primary GitHub-backed run going when optional cloud restore is unavailable."""
+        with tempfile.TemporaryDirectory() as temporary:
+            source_root = Path(temporary)
+
+            def run_git(command, **kwargs):
+                if command[1:3] == ["clone", "--depth=1"]:
+                    repository_path = Path(command[-1])
+                    (repository_path / "Raw").mkdir(parents=True)
+                return subprocess.CompletedProcess(command, 0)
+
+            def find_program(name):
+                return "git" if name == "git" else None
+
+            with (
+                patch("scripts.publish_outputs.shutil.which", side_effect=find_program),
+                patch("scripts.publish_outputs.subprocess.run", side_effect=run_git),
+            ):
+                count = restore_outputs(
+                    source_root,
+                    "gdrive:Writings",
+                    "",
+                    "[gdrive]\ntype = drive\n",
+                    github_repository="private-owner/private-writings",
+                    github_token="secret-token",
+                )
+                self.assertTrue((source_root / "Raw").is_dir())
+
+        self.assertEqual(count, 1)
+
     def test_requires_both_github_repository_and_token(self):
         """Reject incomplete GitHub output credentials."""
         with self.assertRaisesRegex(RuntimeError, "OUTPUT_GITHUB_REPOSITORY and OUTPUT_GITHUB_TOKEN"):
