@@ -360,6 +360,7 @@ def render(
                 f"{renderer_script}:/remarks_renderer.py:ro",
                 "--volume",
                 f"{document_directory}:/in",
+                "--volume",
                 f"{output_directory}:/out",
                 image,
                 "/remarks_renderer.py",

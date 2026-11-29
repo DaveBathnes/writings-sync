@@ -99,6 +99,10 @@ class PipelineConfigurationTests(unittest.TestCase):
                 if call.args[0][:2] == ["nix", "build"]
             )
             image_index = docker_run.index(loaded_image)
+            output_volume = f"{output_directory}:/out"
+            output_volume_index = docker_run.index(output_volume)
+            self.assertEqual(docker_run[output_volume_index - 1], "--volume")
+            self.assertLess(output_volume_index, image_index)
             self.assertEqual(docker_run[image_index + 1 :], [
                 "/remarks_renderer.py",
                 "/in",
