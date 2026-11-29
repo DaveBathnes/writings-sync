@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import re
 import shutil
 import stat
@@ -26,20 +25,6 @@ def _safe_member_path(name: str) -> PurePosixPath | None:
     if not safe_parts:
         return None
     return PurePosixPath(*safe_parts)
-
-
-def _archive_directory(archive: Path, source_dir: Path, destination: Path) -> Path:
-    """Create a stable destination directory while retaining cloud folder paths."""
-    relative = archive.relative_to(source_dir)
-    readable_name = re.sub(r"[^A-Za-z0-9._-]+", "_", archive.stem).strip("._")
-    if not readable_name:
-        readable_name = "notebook"
-    suffix = hashlib.sha256(relative.as_posix().encode("utf-8")).hexdigest()[:8]
-    safe_parents = [
-        re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", part).strip().rstrip(".") or "untitled"
-        for part in relative.parts[:-1]
-    ]
-    return destination.joinpath(*safe_parents, f"{readable_name}-{suffix}")
 
 
 def _extract_archive(archive: Path, target_dir: Path) -> int:
@@ -67,7 +52,7 @@ def _extract_archive(archive: Path, target_dir: Path) -> int:
 
 
 def prepare_remarkable(source_dir: Path, destination: Path) -> int:
-    """Unpack .rmdoc/.zip archives and copy any already-expanded source files."""
+    """Unpack archives into a Xochitl-compatible root and copy expanded files."""
     if not source_dir.is_dir():
         raise FileNotFoundError(f"reMarkable source directory does not exist: {source_dir}")
     destination.mkdir(parents=True, exist_ok=True)
@@ -76,15 +61,13 @@ def prepare_remarkable(source_dir: Path, destination: Path) -> int:
     for archive in sorted(source_dir.rglob("*")):
         if not archive.is_file() or archive.suffix.casefold() not in ARCHIVE_SUFFIXES:
             continue
-        target_dir = _archive_directory(archive, source_dir, destination)
-        count += _extract_archive(archive, target_dir)
+        count += _extract_archive(archive, destination)
 
-    direct_root = destination / "expanded-source"
     for source_file in sorted(source_dir.rglob("*")):
         if not source_file.is_file() or source_file.suffix.casefold() in ARCHIVE_SUFFIXES:
             continue
         relative = source_file.relative_to(source_dir)
-        target = direct_root / relative
+        target = destination / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source_file, target)
         count += 1

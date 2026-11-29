@@ -162,11 +162,13 @@ def sync_google_drive_pdfs(
     root_folder_id: str,
     output_dir: Path,
     device_folder_levels: int = 1,
-) -> int:
+    return_change_status: bool = False,
+) -> int | tuple[int, bool]:
     """Download each newest logical note and write a Google Drive metadata index."""
     files = list_drive_pdfs(service, root_folder_id)
     latest = select_latest_pdfs(files, device_folder_levels)
     output_dir.mkdir(parents=True, exist_ok=True)
+    changed = False
     manifest: dict[str, dict[str, str]] = {}
     used_paths: set[str] = set()
     index_path = output_dir / ".google-drive-sync.json"
@@ -206,6 +208,7 @@ def sync_google_drive_pdfs(
         )
         if not (same_version and target.is_file()):
             _download_pdf(service, drive_file.file_id, target)
+            changed = True
         manifest[relative.as_posix()] = {
             "drive_file_id": drive_file.file_id,
             "modified_time": drive_file.modified_time,
@@ -214,6 +217,8 @@ def sync_google_drive_pdfs(
         }
 
     _remove_stale_managed_files(output_dir, previous_files, manifest)
+    if set(previous_files) != set(manifest):
+        changed = True
     manifest_content = json.dumps(
         {"files": manifest}, indent=2, ensure_ascii=False
     ) + "\n"
@@ -225,6 +230,9 @@ def sync_google_drive_pdfs(
         temporary_index = index_path.with_name(index_path.name + ".tmp")
         temporary_index.write_text(manifest_content, encoding="utf-8")
         os.replace(temporary_index, index_path)
+        changed = True
+    if return_change_status:
+        return len(latest), changed
     return len(latest)
 
 
@@ -278,11 +286,12 @@ def main() -> None:
     from googleapiclient.errors import HttpError
 
     try:
-        count = sync_google_drive_pdfs(
+        count, changed = sync_google_drive_pdfs(
             service,
             folder_id,
             Path(os.environ.get("GOOGLE_DRIVE_OUTPUT_DIR") or "GoogleDrive"),
             device_folder_levels,
+            return_change_status=True,
         )
     except HttpError as exc:
         if getattr(exc.resp, "status", None) == 404:
@@ -294,6 +303,7 @@ def main() -> None:
             ) from exc
         raise
     print(f"Synced {count} latest Google Drive PDF(s).")
+    print(f"GOOGLE_DRIVE_SOURCE_CHANGED={str(changed).lower()}")
 
 
 if __name__ == "__main__":

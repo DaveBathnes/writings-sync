@@ -88,6 +88,46 @@ class OutputPublishingTests(unittest.TestCase):
         self.assertEqual(count, 1)
         self.assertEqual(run.call_args.args[0][3], "gdrive:Writings/Boox")
 
+    def test_publishes_only_requested_managed_output_directories(self):
+        """Avoid syncing unrelated managed folders after a source-specific update."""
+        with tempfile.TemporaryDirectory() as temporary:
+            source_root = Path(temporary)
+            for directory in ("Raw", "reMarkable", "Markdown", "Boox"):
+                (source_root / directory).mkdir()
+
+            with (
+                patch("scripts.publish_outputs.shutil.which", return_value="rclone"),
+                patch("scripts.publish_outputs.subprocess.run") as run,
+            ):
+                count = publish_outputs(
+                    source_root,
+                    "gdrive:Writings",
+                    "",
+                    "config",
+                    google_drive_output_dir=Path("Boox"),
+                    only=(Path("Markdown"), Path("Boox")),
+                )
+
+        self.assertEqual(count, 2)
+        self.assertEqual(
+            [call.args[0][3] for call in run.call_args_list],
+            ["gdrive:Writings/Markdown", "gdrive:Writings/Boox"],
+        )
+
+    def test_rejects_unmanaged_folder_in_publication_selection(self):
+        """Prevent a caller from publishing arbitrary directories by name."""
+        with (
+            patch("scripts.publish_outputs.shutil.which", return_value="rclone"),
+            self.assertRaisesRegex(RuntimeError, "Unknown managed output folder"),
+        ):
+            publish_outputs(
+                Path("."),
+                "gdrive:Writings",
+                "",
+                "config",
+                only=(Path("unrelated"),),
+            )
+
     def test_requires_an_output_destination(self):
         """Reject publishing when neither supported output remote is configured."""
         with self.assertRaisesRegex(RuntimeError, "OUTPUT_GOOGLE_DRIVE_REMOTE"):

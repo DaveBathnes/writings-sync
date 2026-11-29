@@ -36,6 +36,22 @@ def _output_directories(google_drive_output_dir: Path) -> tuple[Path, ...]:
     return (*OUTPUT_DIRECTORIES, directory)
 
 
+def _selected_output_directories(
+    output_directories: tuple[Path, ...], only: tuple[Path, ...] | None
+) -> tuple[Path, ...]:
+    """Restrict publication to known managed output folders when requested."""
+    if only is None:
+        return output_directories
+    requested = set(only)
+    unknown = requested.difference(output_directories)
+    if unknown:
+        raise RuntimeError(
+            "Unknown managed output folder(s): "
+            + ", ".join(sorted(path.as_posix() for path in unknown))
+        )
+    return tuple(directory for directory in output_directories if directory in requested)
+
+
 def _configured_destinations(
     google_drive_remote: str, onedrive_remote: str
 ) -> list[tuple[str, str]]:
@@ -223,13 +239,16 @@ def publish_outputs(
     google_drive_output_dir: Path = Path("GoogleDrive"),
     github_repository: str = "",
     github_token: str = "",
+    only: tuple[Path, ...] | None = None,
 ) -> int:
     """Copy outputs to configured rclone remotes and/or a private GitHub repository."""
     destinations = _configured_destinations(google_drive_remote, onedrive_remote)
     github_repository = _validate_outputs(
         destinations, config_content, github_repository, github_token
     )
-    output_directories = _output_directories(google_drive_output_dir)
+    output_directories = _selected_output_directories(
+        _output_directories(google_drive_output_dir), only
+    )
 
     copied = 0
     if destinations:
@@ -350,10 +369,10 @@ def main() -> None:
     """Restore or publish configured archive directories based on CLI options."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--restore", action="store_true")
+    parser.add_argument("--only", action="append", type=Path)
     args = parser.parse_args()
     try:
-        publisher = restore_outputs if args.restore else publish_outputs
-        count = publisher(
+        arguments = (
             Path.cwd(),
             os.environ.get("OUTPUT_GOOGLE_DRIVE_REMOTE", ""),
             os.environ.get("OUTPUT_ONEDRIVE_REMOTE", ""),
@@ -362,6 +381,11 @@ def main() -> None:
             os.environ.get("OUTPUT_GITHUB_REPOSITORY", ""),
             os.environ.get("OUTPUT_GITHUB_TOKEN", ""),
         )
+        if args.restore:
+            count = restore_outputs(*arguments)
+        else:
+            selected = tuple(args.only) if args.only is not None else None
+            count = publish_outputs(*arguments, only=selected)
     except RuntimeError as exc:
         raise SystemExit(str(exc)) from exc
     action = "Restored" if args.restore else "Published"

@@ -59,6 +59,25 @@ class WorkflowConfigurationTests(unittest.TestCase):
             workflow,
         )
 
+    def test_rmapi_binary_is_cached_and_go_is_only_installed_on_cache_miss(self):
+        """Reuse rmapi across scheduled runs instead of compiling it every time."""
+        workflow = (
+            Path(__file__).parents[1]
+            / ".github"
+            / "workflows"
+            / "writings-sync.yml"
+        ).read_text(encoding="utf-8")
+
+        rmapi_cache = workflow.index("id: rmapi-cache")
+        go_setup = workflow.index("name: Set up Go for rmapi")
+        source_sync = workflow.index("run: python scripts/run_pipeline.py sync")
+
+        self.assertLess(rmapi_cache, go_setup)
+        self.assertLess(go_setup, source_sync)
+        self.assertIn("path: ${{ runner.temp }}/rmapi", workflow)
+        self.assertIn("steps.rmapi-cache.outputs.cache-hit != 'true'", workflow)
+        self.assertIn("FORCE_OUTPUT_PUBLISH", workflow)
+
 
 if __name__ == "__main__":
     unittest.main()

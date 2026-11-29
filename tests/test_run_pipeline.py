@@ -12,6 +12,8 @@ from scripts.run_pipeline import (
     WorkflowConfigurationError,
     _prepare_rmapi,
     _render_remarks,
+    process_and_publish,
+    sync_sources,
     validate_configuration,
 )
 
@@ -33,6 +35,7 @@ class PipelineConfigurationTests(unittest.TestCase):
             input_directory = runner_temp / "remarks-input"
             input_directory.mkdir()
             (input_directory / "note.rmdoc").touch()
+            (input_directory / "note.metadata").touch()
             output_directory = runner_temp / "remarks-output"
             loaded_image = "remarks-bin:jia2b0c8dl2jlvi5q85yw84a0"
 
@@ -66,6 +69,23 @@ class PipelineConfigurationTests(unittest.TestCase):
             self.assertEqual(docker_run[-3], loaded_image)
             self.assertTrue(docker_load.kwargs["capture_output"])
             self.assertTrue(docker_load.kwargs["text"])
+
+    def test_remarks_rejects_input_without_root_level_metadata(self):
+        """Fail before building Remarks if prepared files are not Xochitl-like."""
+        with tempfile.TemporaryDirectory() as temporary:
+            runner_temp = Path(temporary)
+            input_directory = runner_temp / "remarks-input"
+            input_directory.mkdir()
+            (input_directory / "note.rmdoc").touch()
+
+            with (
+                patch("scripts.run_pipeline._run_script"),
+                patch("scripts.run_pipeline._run") as run_command,
+                self.assertRaisesRegex(RuntimeError, "root-level \\.metadata"),
+            ):
+                _render_remarks(input_directory, runner_temp / "remarks-output")
+
+            run_command.assert_not_called()
 
     def test_rmapi_build_fetches_the_pinned_source_revision(self):
         """Keep the cloud-download tool reproducible across workflow runs."""
@@ -105,6 +125,164 @@ class PipelineConfigurationTests(unittest.TestCase):
             )
             self.assertEqual(executable, runner_temp / "rmapi")
             self.assertEqual(config_file.read_text(encoding="utf-8"), "config: value\n")
+
+    def test_rmapi_reuses_a_cached_executable(self):
+        """Avoid rebuilding the pinned rmapi binary when Actions restored its cache."""
+        with tempfile.TemporaryDirectory() as temporary:
+            runner_temp = Path(temporary)
+            executable = runner_temp / "rmapi"
+            executable.write_bytes(b"cached executable")
+            with (
+                patch("scripts.run_pipeline._runner_temp", return_value=runner_temp),
+                patch("scripts.run_pipeline._run") as run,
+                patch.dict("os.environ", {"RMAPI_CONFIG_YAML": "config: value"}),
+            ):
+                actual_executable, _config_file = _prepare_rmapi()
+
+            self.assertEqual(actual_executable, executable)
+            self.assertEqual(executable.read_bytes(), b"cached executable")
+            run.assert_not_called()
+
+    def test_process_skips_transcription_and_publication_when_no_source_changed(self):
+        """Avoid all processing and output sync work on an unchanged scheduled run."""
+        with (
+            patch.dict(
+                "os.environ",
+                {
+                    "REMARKABLE_ENABLED": "true",
+                    "REMARKABLE_SOURCE_CHANGED": "false",
+                    "GOOGLE_DRIVE_ENABLED": "true",
+                    "GOOGLE_DRIVE_SOURCE_CHANGED": "false",
+                    "FORCE_OUTPUT_PUBLISH": "false",
+                },
+                clear=True,
+            ),
+            patch("scripts.run_pipeline._run_script") as run_script,
+        ):
+            process_and_publish()
+
+        run_script.assert_not_called()
+
+    def test_processes_only_changed_sources_and_publishes_their_outputs(self):
+        """Leave unchanged Google Drive outputs alone when only reMarkable changed."""
+        with tempfile.TemporaryDirectory() as temporary:
+            with (
+                patch.dict(
+                    "os.environ",
+                    {
+                        "RUNNER_TEMP": temporary,
+                        "REMARKABLE_ENABLED": "true",
+                        "REMARKABLE_SOURCE_CHANGED": "true",
+                        "GOOGLE_DRIVE_ENABLED": "true",
+                        "GOOGLE_DRIVE_SOURCE_CHANGED": "false",
+                        "FORCE_OUTPUT_PUBLISH": "false",
+                    },
+                    clear=True,
+                ),
+                patch("scripts.run_pipeline._reset_directory"),
+                patch("scripts.run_pipeline._render_remarks"),
+                patch("scripts.run_pipeline._run_script") as run_script,
+            ):
+                process_and_publish()
+
+            calls = [call.args for call in run_script.call_args_list]
+            transcription = next(call for call in calls if call[0] == "transcribe_pdfs.py")
+            publication = next(call for call in calls if call[0] == "publish_outputs.py")
+
+        self.assertIn("--skip-google-drive", transcription)
+        self.assertNotIn("--skip-remarkable", transcription)
+        self.assertEqual(
+            publication,
+            ("publish_outputs.py", "--only", "Raw", "--only", "reMarkable", "--only", "Markdown"),
+        )
+
+    def test_google_drive_change_skips_remarkable_and_limits_publication(self):
+        """Process Drive PDFs alone and publish only their archive and Markdown."""
+        with tempfile.TemporaryDirectory() as temporary:
+            with (
+                patch.dict(
+                    "os.environ",
+                    {
+                        "RUNNER_TEMP": temporary,
+                        "REMARKABLE_ENABLED": "true",
+                        "REMARKABLE_SOURCE_CHANGED": "false",
+                        "GOOGLE_DRIVE_ENABLED": "true",
+                        "GOOGLE_DRIVE_SOURCE_CHANGED": "true",
+                        "GOOGLE_DRIVE_OUTPUT_DIR": "Boox",
+                        "FORCE_OUTPUT_PUBLISH": "false",
+                    },
+                    clear=True,
+                ),
+                patch("scripts.run_pipeline._render_remarks") as render_remarks,
+                patch("scripts.run_pipeline._run_script") as run_script,
+            ):
+                process_and_publish()
+
+            calls = [call.args for call in run_script.call_args_list]
+            transcription = next(call for call in calls if call[0] == "transcribe_pdfs.py")
+            publication = next(call for call in calls if call[0] == "publish_outputs.py")
+
+        render_remarks.assert_not_called()
+        self.assertIn("--skip-remarkable", transcription)
+        self.assertNotIn("--skip-google-drive", transcription)
+        self.assertEqual(
+            publication,
+            ("publish_outputs.py", "--only", "Boox", "--only", "Markdown"),
+        )
+
+    def test_manual_run_can_publish_all_outputs_without_source_changes(self):
+        """Allow manual runs to seed a newly configured output destination."""
+        with (
+            patch.dict(
+                "os.environ",
+                {
+                    "REMARKABLE_ENABLED": "true",
+                    "REMARKABLE_SOURCE_CHANGED": "false",
+                    "GOOGLE_DRIVE_ENABLED": "false",
+                    "GOOGLE_DRIVE_SOURCE_CHANGED": "false",
+                    "FORCE_OUTPUT_PUBLISH": "true",
+                },
+                clear=True,
+            ),
+            patch("scripts.run_pipeline._run_script") as run_script,
+        ):
+            process_and_publish()
+
+        self.assertEqual(run_script.call_args_list[0].args, ("publish_outputs.py",))
+        self.assertEqual(len(run_script.call_args_list), 1)
+
+    def test_sync_records_google_drive_change_status_for_the_process_phase(self):
+        """Pass the Drive synchronization result to the later processing step."""
+        with (
+            patch.dict(
+                "os.environ",
+                {
+                    "REMARKABLE_ENABLED": "false",
+                    "GOOGLE_DRIVE_ENABLED": "true",
+                },
+                clear=True,
+            ),
+            patch(
+                "scripts.run_pipeline._run_script",
+                side_effect=[
+                    "",
+                    "Synced 2 latest Google Drive PDF(s).\n"
+                    "GOOGLE_DRIVE_SOURCE_CHANGED=true",
+                ],
+            ) as run_script,
+            patch("scripts.run_pipeline._write_github_environment") as write_environment,
+        ):
+            sync_sources()
+
+        self.assertEqual(run_script.call_args_list[0].args, ("publish_outputs.py", "--restore"))
+        self.assertEqual(run_script.call_args_list[1].args, ("sync_google_drive.py",))
+        self.assertTrue(run_script.call_args_list[1].kwargs["capture_output"])
+        write_environment.assert_called_once_with(
+            {
+                "REMARKABLE_SOURCE_CHANGED": False,
+                "GOOGLE_DRIVE_SOURCE_CHANGED": True,
+            }
+        )
 
     def test_rmapi_does_not_reuse_a_short_lived_user_token(self):
         """Let each fresh runner obtain a new user token from the device token."""

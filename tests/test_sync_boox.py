@@ -168,9 +168,15 @@ class GoogleDriveSyncTests(unittest.TestCase):
                 target.write_text(file_id, encoding="utf-8")
 
             with patch("scripts.sync_google_drive._download_pdf", side_effect=download):
-                count = sync_google_drive_pdfs(service, "source-folder", archive)
+                count, changed = sync_google_drive_pdfs(
+                    service,
+                    "source-folder",
+                    archive,
+                    return_change_status=True,
+                )
 
             self.assertEqual(count, 1)
+            self.assertTrue(changed)
             self.assertEqual((archive / "Today.pdf").read_text(encoding="utf-8"), "new-note")
             self.assertFalse(old_path.exists())
             self.assertEqual((archive / "unrelated.pdf").read_text(encoding="utf-8"), "untracked")
@@ -204,9 +210,16 @@ class GoogleDriveSyncTests(unittest.TestCase):
                 sync_google_drive_pdfs(service, "source-folder", archive)
                 manifest_path = archive / ".google-drive-sync.json"
                 manifest_modified = manifest_path.stat().st_mtime_ns
-                sync_google_drive_pdfs(service, "source-folder", archive)
+                count, changed = sync_google_drive_pdfs(
+                    service,
+                    "source-folder",
+                    archive,
+                    return_change_status=True,
+                )
 
             fetch.assert_called_once()
+            self.assertEqual(count, 1)
+            self.assertFalse(changed)
             self.assertEqual(manifest_path.stat().st_mtime_ns, manifest_modified)
 
 

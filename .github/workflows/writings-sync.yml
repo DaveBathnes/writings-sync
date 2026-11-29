@@ -39,8 +39,16 @@ jobs:
           OUTPUT_GITHUB_TOKEN: ${{ secrets.OUTPUT_GITHUB_TOKEN }}
         run: python scripts/run_pipeline.py validate
 
-      - name: Set up Go for rmapi
+      - name: Cache rmapi executable
+        id: rmapi-cache
         if: env.REMARKABLE_ENABLED == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/rmapi
+          key: rmapi-${{ runner.os }}-${{ runner.arch }}-aa60dac8a8dbb1b4eb6a25f2caf2f3daea573373
+
+      - name: Set up Go for rmapi
+        if: env.REMARKABLE_ENABLED == 'true' && steps.rmapi-cache.outputs.cache-hit != 'true'
         uses: actions/setup-go@v5
         with:
           go-version: "stable"
@@ -97,5 +105,6 @@ jobs:
           OUTPUT_ONEDRIVE_REMOTE: ${{ secrets.OUTPUT_ONEDRIVE_REMOTE }}
           OUTPUT_GITHUB_REPOSITORY: ${{ secrets.OUTPUT_GITHUB_REPOSITORY }}
           OUTPUT_GITHUB_TOKEN: ${{ secrets.OUTPUT_GITHUB_TOKEN }}
+          FORCE_OUTPUT_PUBLISH: ${{ github.event_name == 'workflow_dispatch' }}
         run: python scripts/run_pipeline.py process
 
