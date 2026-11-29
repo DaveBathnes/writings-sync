@@ -13,6 +13,7 @@ from pathlib import Path
 
 GEMINI_MAX_ATTEMPTS = 5
 MAX_GEMINI_INLINE_RETRY_DELAY_SECONDS = 300.0
+INITIAL_GEMINI_RETRY_DELAY_SECONDS = 10.0
 DEFAULT_GEMINI_REQUEST_INTERVAL_SECONDS = 12.0
 GEMINI_REQUEST_INTERVAL_ENV = "GEMINI_MIN_REQUEST_INTERVAL_SECONDS"
 TRANSIENT_GEMINI_NETWORK_ERROR_NAMES = frozenset(
@@ -301,7 +302,13 @@ class GeminiTranscriber:
                         status_code,
                         defer_remaining=(status_code == 429 or server_delay is not None),
                     ) from error
-                delay = max(min(5 * 2**attempt, 60), server_delay or 0)
+                delay = max(
+                    min(
+                        INITIAL_GEMINI_RETRY_DELAY_SECONDS * 2**attempt,
+                        MAX_GEMINI_INLINE_RETRY_DELAY_SECONDS,
+                    ),
+                    server_delay or 0,
+                )
                 print(
                     f"Gemini returned a transient {status} error for page {page_number} "
                     f"(attempt {attempt + 1}/{GEMINI_MAX_ATTEMPTS}); "

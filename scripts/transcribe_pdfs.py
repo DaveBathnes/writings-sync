@@ -30,6 +30,7 @@ else:
 
 PENDING_SOURCES_KEY = "_pending_sources"
 MARKDOWN_FORMAT_VERSION = 2
+DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
 
 
 def _safe_component(value: str) -> str:
@@ -346,7 +347,7 @@ def transcribe_pdf_sources(
     remarks_dir: Path | None,
     output_dir: Path,
     api_key: str,
-    model: str = "gemini-3.8-flash",
+    model: str = DEFAULT_GEMINI_MODEL,
     include_remarkable: bool = True,
     include_google_drive: bool = True,
 ) -> int:
@@ -598,7 +599,7 @@ def main() -> None:
     parser.add_argument("--skip-google-drive", action="store_true")
     args = parser.parse_args()
     api_key = os.environ.get("GEMINI_API_KEY", "")
-    model = os.environ.get("GEMINI_MODEL") or "gemini-3.8-flash"
+    model = os.environ.get("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL
     processed = transcribe_pdf_sources(
         args.google_drive_dir,
         args.remarkable_dir,

@@ -19,10 +19,12 @@ from scripts.integrations.gemini import (
     build_transcription_prompt as _build_transcription_prompt,
 )
 from scripts.transcribe_pdfs import (
+    DEFAULT_GEMINI_MODEL,
     MARKDOWN_FORMAT_VERSION,
     _load_google_drive_metadata,
     _split_frontmatter,
     format_page_transcriptions,
+    main as transcribe_main,
     transcribe_pdf_sources,
 )
 
@@ -71,6 +73,30 @@ class TranscriptionFormattingTests(unittest.TestCase):
                 ValueError, "must be a positive number of seconds"
             ):
                 _gemini_request_interval_seconds()
+
+    def test_transcription_cli_uses_default_model_or_configured_override(self):
+        """Use the current default model unless an explicit model is configured."""
+        with (
+            patch.dict(os.environ, {"GEMINI_MODEL": ""}),
+            patch("sys.argv", ["transcribe_pdfs.py"]),
+            patch(
+                "scripts.transcribe_pdfs.transcribe_pdf_sources", return_value=0
+            ) as transcribe,
+        ):
+            transcribe_main()
+
+        self.assertEqual(transcribe.call_args.args[5], DEFAULT_GEMINI_MODEL)
+
+        with (
+            patch.dict(os.environ, {"GEMINI_MODEL": "custom-model"}),
+            patch("sys.argv", ["transcribe_pdfs.py"]),
+            patch(
+                "scripts.transcribe_pdfs.transcribe_pdf_sources", return_value=0
+            ) as transcribe,
+        ):
+            transcribe_main()
+
+        self.assertEqual(transcribe.call_args.args[5], "custom-model")
 
     def test_gemini_page_requests_are_spaced_by_the_configured_interval(self):
         """Ensure successive page API calls cannot form an unpaced burst."""
@@ -155,7 +181,7 @@ class TranscriptionFormattingTests(unittest.TestCase):
                     sys.modules,
                     {"google": google_module, "google.genai": genai_module},
                 ),
-                patch("scripts.integrations.gemini.time.sleep"),
+                patch("scripts.integrations.gemini.time.sleep") as sleep,
             ):
                 transcription = transcriber.transcribe_page(
                     image_path, 1, "Test note", "Google Drive"
@@ -163,6 +189,9 @@ class TranscriptionFormattingTests(unittest.TestCase):
 
         self.assertEqual(transcription, "transcribed")
         self.assertEqual(models.generate_content.call_count, 5)
+        self.assertEqual(
+            [call.args[0] for call in sleep.call_args_list], [10, 20, 40, 80]
+        )
 
     def test_gemini_honors_server_retry_delay_for_rate_limit_errors(self):
         """Wait for Gemini's suggested cooldown instead of retrying a 429 too early."""
@@ -386,7 +415,7 @@ class TranscriptionFormattingTests(unittest.TestCase):
 
         self.assertEqual(transcription, "transcribed")
         self.assertEqual(models.generate_content.call_count, 2)
-        sleep.assert_called_once_with(5)
+        sleep.assert_called_once_with(10)
 
     def test_transient_failure_saves_page_progress_for_the_next_run(self):
         """Resume at the failed page instead of paying to transcribe completed pages again."""
