@@ -256,6 +256,11 @@ def main() -> None:
         raise SystemExit(
             "Set GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON and GOOGLE_DRIVE_FOLDER_ID before syncing Google Drive PDFs."
         )
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", folder_id):
+        raise SystemExit(
+            "GOOGLE_DRIVE_FOLDER_ID must be the folder ID from the Drive URL "
+            "(the value after /folders/), not a path or full URL."
+        )
     try:
         device_folder_levels = int(
             os.environ.get("GOOGLE_DRIVE_DEVICE_FOLDER_LEVELS") or "1"
@@ -270,12 +275,24 @@ def main() -> None:
         )
 
     service = _create_drive_service(service_account_json)
-    count = sync_google_drive_pdfs(
-        service,
-        folder_id,
-        Path(os.environ.get("GOOGLE_DRIVE_OUTPUT_DIR") or "GoogleDrive"),
-        device_folder_levels,
-    )
+    from googleapiclient.errors import HttpError
+
+    try:
+        count = sync_google_drive_pdfs(
+            service,
+            folder_id,
+            Path(os.environ.get("GOOGLE_DRIVE_OUTPUT_DIR") or "GoogleDrive"),
+            device_folder_levels,
+        )
+    except HttpError as exc:
+        if getattr(exc.resp, "status", None) == 404:
+            raise SystemExit(
+                "Google Drive could not find or access the configured source folder. "
+                "Check GOOGLE_DRIVE_FOLDER_ID (the value after /folders/) and share "
+                "the folder with the service account as Viewer, then update the "
+                "GitHub Actions secret."
+            ) from exc
+        raise
     print(f"Synced {count} latest Google Drive PDF(s).")
 
 

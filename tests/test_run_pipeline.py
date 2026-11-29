@@ -146,6 +146,18 @@ class PipelineConfigurationTests(unittest.TestCase):
                 }
             )
 
+    def test_google_drive_source_rejects_dot_as_folder_id(self):
+        """Fail validation before syncing when the configured Drive ID is a placeholder."""
+        with self.assertRaisesRegex(WorkflowConfigurationError, "GOOGLE_DRIVE_FOLDER_ID"):
+            validate_configuration(
+                {
+                    "GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON": "service-account-json",
+                    "GOOGLE_DRIVE_FOLDER_ID": ".",
+                    "OUTPUT_GITHUB_REPOSITORY": "owner/archive",
+                    "OUTPUT_GITHUB_TOKEN": "github-token",
+                }
+            )
+
     def test_remarkable_user_token_alone_is_not_a_valid_source(self):
         """Require either a complete rmapi config or its device token."""
         with self.assertRaisesRegex(WorkflowConfigurationError, "RMAPI_CONFIG_YAML"):

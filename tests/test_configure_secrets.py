@@ -13,6 +13,8 @@ from scripts.configure_secrets import (
     MANAGED_SECRETS,
     SetupError,
     _ask_rclone_destination,
+    _configure_gemini,
+    _configure_google_drive,
     _configure_remarkable,
     _ensure_github_cli,
     _existing_github_secrets,
@@ -21,11 +23,53 @@ from scripts.configure_secrets import (
     _rclone_config_for_remotes,
     apply_secrets,
     main,
+    update_google_drive_folder_secret,
 )
 
 
 class ConfigureSecretsTests(unittest.TestCase):
-    """Ensure the wizard passes credential values safely and scopes cleanup."""
+    """Ensure the wizard safely reuses credentials and scopes secret updates."""
+
+    @patch("builtins.input", side_effect=["", "", "", "", "onyx", "1", ""])
+    @patch("scripts.configure_secrets._read_secret_file")
+    @patch("scripts.configure_secrets._open_page")
+    def test_google_drive_setup_rejects_folder_name_instead_of_url(
+        self, _open_page, read_secret_file, _input
+    ):
+        """Explain that a folder's display name is not its URL or ID."""
+        read_secret_file.return_value = json.dumps(
+            {"type": "service_account", "client_email": "reader@example.com"}
+        )
+
+        with self.assertRaisesRegex(SetupError, "Do not enter the folder name"):
+            _configure_google_drive({}, no_browser=True)
+
+    @patch(
+        "builtins.input",
+        side_effect=[
+            "",
+            "",
+            "",
+            "",
+            "https://drive.google.com/drive/u/0/folders/abc_123?usp=sharing",
+            "1",
+            "",
+        ],
+    )
+    @patch("scripts.configure_secrets._read_secret_file")
+    @patch("scripts.configure_secrets._open_page")
+    def test_google_drive_setup_extracts_folder_id_from_url(
+        self, _open_page, read_secret_file, _input
+    ):
+        """Accept the copied folder link and store only its ID for the workflow."""
+        read_secret_file.return_value = json.dumps(
+            {"type": "service_account", "client_email": "reader@example.com"}
+        )
+        secrets = {}
+
+        _configure_google_drive(secrets, no_browser=True)
+
+        self.assertEqual(secrets["GOOGLE_DRIVE_FOLDER_ID"], "abc_123")
 
     @patch("scripts.configure_secrets.urllib.request.urlopen")
     @patch(
@@ -84,6 +128,41 @@ class ConfigureSecretsTests(unittest.TestCase):
             True,
         )
 
+    @patch("builtins.print")
+    @patch("scripts.configure_secrets._open_page")
+    @patch("scripts.configure_secrets._register_remarkable_device")
+    @patch("scripts.configure_secrets._yes_no", side_effect=[True, False])
+    def test_remarkable_setup_reuses_existing_device_token(
+        self, yes_no, register, open_page, _print
+    ):
+        """Keep the registered device token instead of adding another integration."""
+        secrets = {}
+
+        _configure_remarkable(
+            secrets,
+            no_browser=True,
+            existing={"RMAPI_DEVICE_TOKEN", "REMARKABLE_TOKEN_JSON"},
+        )
+
+        self.assertEqual(secrets, {})
+        register.assert_not_called()
+        open_page.assert_not_called()
+        self.assertEqual(yes_no.call_count, 2)
+
+    @patch("scripts.configure_secrets._open_page")
+    @patch("scripts.configure_secrets._required_hidden_value")
+    @patch("scripts.configure_secrets._yes_no", return_value=True)
+    def test_gemini_setup_reuses_existing_api_key(self, yes_no, hidden_value, open_page):
+        """Avoid requesting or replacing a key when an existing one is retained."""
+        secrets = {}
+
+        _configure_gemini(secrets, no_browser=True, existing={"GEMINI_API_KEY"})
+
+        self.assertEqual(secrets, {})
+        yes_no.assert_called_once_with("Reuse the existing Gemini API key?", default=True)
+        hidden_value.assert_not_called()
+        open_page.assert_not_called()
+
     @patch("scripts.configure_secrets.subprocess.run")
     @patch("scripts.configure_secrets._refresh_windows_path")
     @patch(
@@ -106,10 +185,10 @@ class ConfigureSecretsTests(unittest.TestCase):
 
     @patch("scripts.configure_secrets.subprocess.run")
     @patch("builtins.input", return_value="APPLY")
-    def test_secret_values_are_sent_on_stdin_and_stale_managed_values_removed(
+    def test_secret_values_are_updated_without_removing_existing_values(
         self, _input, run
     ):
-        """Keep the token out of argv and delete only known unused secrets."""
+        """Keep the token out of argv and preserve secrets omitted from this setup."""
         run.return_value = subprocess.CompletedProcess(args=[], returncode=0)
         token = "private-value-not-for-argv"
         existing = {"GEMINI_API_KEY", "OUTPUT_GITHUB_TOKEN", "UNRELATED_SECRET"}
@@ -124,10 +203,7 @@ class ConfigureSecretsTests(unittest.TestCase):
         )
         self.assertEqual(set_call.kwargs["input"], token)
         self.assertNotIn(token, " ".join(set_call.args[0]))
-        self.assertEqual(
-            run.call_args_list[1].args[0],
-            ["gh", "secret", "delete", "GEMINI_API_KEY", "--repo", "owner/processor"],
-        )
+        self.assertEqual(run.call_count, 1)
         self.assertNotIn("UNRELATED_SECRET", str(run.call_args_list))
 
     @patch("builtins.input", return_value="no")
@@ -259,6 +335,56 @@ class ConfigureSecretsTests(unittest.TestCase):
             no_browser=True, rclone_config=Path("rclone.conf")
         )
 
+    @patch("scripts.configure_secrets.subprocess.run")
+    @patch("scripts.configure_secrets._processor_repository", return_value="owner/fork")
+    @patch("scripts.configure_secrets._ensure_github_cli")
+    @patch(
+        "builtins.input",
+        return_value="https://drive.google.com/drive/folders/folder_123?usp=sharing",
+    )
+    def test_folder_secret_update_changes_only_folder_id(
+        self, _input, _ensure_github_cli, _processor_repository, run
+    ):
+        """Update the folder ID from a link without changing other Actions secrets."""
+        update_google_drive_folder_secret()
+
+        run.assert_called_once_with(
+            [
+                "gh",
+                "secret",
+                "set",
+                "GOOGLE_DRIVE_FOLDER_ID",
+                "--repo",
+                "owner/fork",
+            ],
+            input="folder_123",
+            text=True,
+            check=True,
+        )
+
+    @patch("scripts.configure_secrets.subprocess.run")
+    @patch("scripts.configure_secrets._processor_repository", return_value="owner/fork")
+    @patch("scripts.configure_secrets._ensure_github_cli")
+    @patch("builtins.input", return_value="onyx")
+    def test_folder_secret_update_rejects_folder_name_without_writing(
+        self, _input, _ensure_github_cli, _processor_repository, run
+    ):
+        """Require a Drive folder URL and do not write a display name as its ID."""
+        with self.assertRaisesRegex(SetupError, "Do not enter the folder name"):
+            update_google_drive_folder_secret()
+
+        run.assert_not_called()
+
+    @patch("scripts.configure_secrets.update_google_drive_folder_secret")
+    @patch("scripts.configure_secrets.run_setup")
+    def test_main_runs_folder_only_update_mode(self, run_setup, update_folder):
+        """Expose the narrow folder-ID update without invoking the full wizard."""
+        result = main(["--update-google-drive-folder"])
+
+        self.assertEqual(result, 0)
+        update_folder.assert_called_once_with()
+        run_setup.assert_not_called()
+
     @patch("scripts.configure_secrets.shutil.which", return_value="rclone")
     @patch("scripts.configure_secrets._run_captured")
     def test_rclone_rejects_missing_supplied_config_before_running_rclone(
@@ -287,7 +413,7 @@ class ConfigureSecretsTests(unittest.TestCase):
 
     @patch("scripts.configure_secrets.subprocess.run")
     def test_existing_secret_lookup_fetches_names_only(self, run):
-        """List names for cleanup planning without reading secret values."""
+        """List names for safe credential reuse without reading secret values."""
         run.return_value = subprocess.CompletedProcess(
             args=[], returncode=0, stdout="GEMINI_API_KEY\nOTHER_SECRET\n", stderr=""
         )

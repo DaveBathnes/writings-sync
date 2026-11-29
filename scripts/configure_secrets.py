@@ -90,6 +90,23 @@ def _read_secret_file(label: str) -> str:
         return contents
 
 
+def _google_drive_folder_id(folder_url: str) -> str:
+    """Extract a folder ID from a Google Drive folder URL."""
+    match = re.fullmatch(
+        r"https?://drive\.google\.com/(?:drive/(?:u/\d+/)?folders|folders)/"
+        r"([A-Za-z0-9_-]+)/?(?:[?#].*)?",
+        folder_url.strip(),
+    )
+    if not match:
+        raise SetupError(
+            "That is not a Google Drive folder URL. Open the source folder in Drive "
+            "and paste its browser URL (for example, "
+            "https://drive.google.com/drive/folders/1AbC...). Do not enter the "
+            "folder name, such as 'onyx'."
+        )
+    return match.group(1)
+
+
 def _required_hidden_value(label: str) -> str:
     """Prompt for a required token without echoing it to the terminal."""
     while True:
@@ -243,9 +260,13 @@ def _configure_google_drive(secrets: dict[str, str], no_browser: bool) -> None:
         f"{service_account['client_email']}"
     )
     input("After sharing the folder, press Enter to continue.")
-    folder_id = input("Google Drive source folder ID (the value after /folders/): ").strip()
-    if not folder_id:
-        raise SetupError("A Google Drive source folder ID is required.")
+    print(
+        "Open the source folder in Google Drive and copy its URL from your browser. "
+        "Paste the whole URL below; the wizard will extract its ID. The folder's "
+        "display name (for example, 'onyx') is not its ID."
+    )
+    folder_url = input("Google Drive source folder URL: ").strip()
+    folder_id = _google_drive_folder_id(folder_url)
     levels = (
         input("Leading device-folder levels to ignore when matching copies [1]: ").strip()
         or "1"
@@ -308,20 +329,43 @@ def _register_remarkable_device(code: str) -> str:
     return device_token
 
 
-def _configure_remarkable(secrets: dict[str, str], no_browser: bool) -> None:
-    """Collect reMarkable authentication and the optional preferred renderer token."""
-    _open_page(
-        "Get a reMarkable one-time device code",
-        "https://my.remarkable.com/device/browser/connect",
-        no_browser,
-    )
-    print("The one-time code is exchanged securely and is not saved in this checkout.")
-    device_code = _required_hidden_value("reMarkable one-time device code")
-    secrets["RMAPI_DEVICE_TOKEN"] = _register_remarkable_device(device_code)
-    if _yes_no(
-        "Configure the plugin token for its preferred-quality PDF renderer?",
-        default=False,
-    ):
+def _configure_remarkable(
+    secrets: dict[str, str], no_browser: bool, existing: set[str] | None = None
+) -> None:
+    """Reuse existing reMarkable credentials or collect new ones when requested."""
+    existing = existing or set()
+    if "RMAPI_DEVICE_TOKEN" in existing:
+        print(
+            "An existing reMarkable device token is saved in GitHub Actions. "
+            "Reusing it avoids registering another device integration."
+        )
+        register_device = not _yes_no(
+            "Reuse the existing reMarkable device token?", default=True
+        )
+    else:
+        register_device = True
+
+    if register_device:
+        _open_page(
+            "Get a reMarkable one-time device code",
+            "https://my.remarkable.com/device/browser/connect",
+            no_browser,
+        )
+        print("The one-time code is exchanged securely and is not saved in this checkout.")
+        device_code = _required_hidden_value("reMarkable one-time device code")
+        secrets["RMAPI_DEVICE_TOKEN"] = _register_remarkable_device(device_code)
+
+    if "REMARKABLE_TOKEN_JSON" in existing:
+        configure_renderer = _yes_no(
+            "Update the existing plugin token for the preferred-quality PDF renderer?",
+            default=False,
+        )
+    else:
+        configure_renderer = _yes_no(
+            "Configure the plugin token for its preferred-quality PDF renderer?",
+            default=False,
+        )
+    if configure_renderer:
         _open_page(
             "Remarkable Sync for Obsidian setup",
             "https://github.com/TimDommett/Remarkable-Sync---Obsidian-Plugin",
@@ -334,8 +378,14 @@ def _configure_remarkable(secrets: dict[str, str], no_browser: bool) -> None:
         secrets["REMARKABLE_TOKEN_JSON"] = _read_secret_file("the plugin's token.json file")
 
 
-def _configure_gemini(secrets: dict[str, str], no_browser: bool) -> None:
-    """Collect a Gemini API key for transcribing new or changed PDFs."""
+def _configure_gemini(
+    secrets: dict[str, str], no_browser: bool, existing: set[str] | None = None
+) -> None:
+    """Reuse an existing Gemini API key or collect a replacement."""
+    if existing and "GEMINI_API_KEY" in existing and _yes_no(
+        "Reuse the existing Gemini API key?", default=True
+    ):
+        return
     _open_page("Create a Gemini API key", "https://aistudio.google.com/apikey", no_browser)
     secrets["GEMINI_API_KEY"] = _required_hidden_value("Gemini API key")
 
@@ -545,16 +595,19 @@ def _existing_github_secrets(repository: str) -> set[str]:
 
 
 def apply_secrets(repository: str, secrets: dict[str, str], existing: set[str]) -> bool:
-    """Preview, confirm, then update selected secrets and remove stale managed ones."""
+    """Preview and update supplied secrets without changing omitted values."""
     unknown = set(secrets) - MANAGED_SECRETS
     if unknown:
         raise SetupError(
             f"Refusing to manage unexpected secret names: {', '.join(sorted(unknown))}"
         )
-    removed = sorted((existing & MANAGED_SECRETS) - set(secrets))
     updated = sorted(secrets)
     print(f"\nSecrets to set in {repository}: {', '.join(updated) if updated else '(none)'}")
-    print(f"Managed secrets to delete: {', '.join(removed) if removed else '(none)'}")
+    preserved = sorted((existing & MANAGED_SECRETS) - set(secrets))
+    print(
+        "Existing managed secrets left unchanged: "
+        f"{', '.join(preserved) if preserved else '(none)'}"
+    )
     print("Secret values will not be printed or passed as command-line arguments.")
     if input(f"Type APPLY to update {repository}: ").strip() != "APPLY":
         print("Cancelled; no secrets were changed.")
@@ -568,12 +621,6 @@ def apply_secrets(repository: str, secrets: dict[str, str], existing: set[str]) 
             check=True,
         )
         print(f"Set {name}.")
-    for name in removed:
-        subprocess.run(
-            ["gh", "secret", "delete", name, "--repo", repository],
-            check=True,
-        )
-        print(f"Removed unused managed secret {name}.")
     return True
 
 
@@ -587,6 +634,7 @@ def run_setup(
     )
     _ensure_github_cli()
     repository = _processor_repository()
+    existing = _existing_github_secrets(repository)
     sources = _select_options(
         "Choose at least one source",
         {"g": "Google Drive PDFs", "r": "reMarkable cloud"},
@@ -595,11 +643,29 @@ def run_setup(
     if "Google Drive PDFs" in sources:
         _configure_google_drive(secrets, no_browser)
     if "reMarkable cloud" in sources:
-        _configure_remarkable(secrets, no_browser)
-    _configure_gemini(secrets, no_browser)
+        _configure_remarkable(secrets, no_browser, existing)
+    _configure_gemini(secrets, no_browser, existing)
     _configure_outputs(secrets, no_browser, rclone_config)
-    existing = _existing_github_secrets(repository)
     return apply_secrets(repository, secrets, existing)
+
+
+def update_google_drive_folder_secret() -> None:
+    """Update only the Google Drive source folder ID Actions secret."""
+    _ensure_github_cli()
+    repository = _processor_repository()
+    print(
+        "Only GOOGLE_DRIVE_FOLDER_ID will be changed; all other Actions secrets "
+        "will be left untouched."
+    )
+    folder_url = input("Google Drive source folder URL: ").strip()
+    folder_id = _google_drive_folder_id(folder_url)
+    subprocess.run(
+        ["gh", "secret", "set", "GOOGLE_DRIVE_FOLDER_ID", "--repo", repository],
+        input=folder_id,
+        text=True,
+        check=True,
+    )
+    print("Updated GOOGLE_DRIVE_FOLDER_ID.")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -616,12 +682,20 @@ def main(argv: list[str] | None = None) -> int:
         metavar="PATH",
         help="Use an existing rclone config file instead of opening rclone config.",
     )
+    parser.add_argument(
+        "--update-google-drive-folder",
+        action="store_true",
+        help="Update only GOOGLE_DRIVE_FOLDER_ID from a Google Drive folder URL.",
+    )
     arguments = parser.parse_args(argv)
     try:
-        run_setup(
-            no_browser=arguments.no_browser,
-            rclone_config=arguments.rclone_config,
-        )
+        if arguments.update_google_drive_folder:
+            update_google_drive_folder_secret()
+        else:
+            run_setup(
+                no_browser=arguments.no_browser,
+                rclone_config=arguments.rclone_config,
+            )
     except (SetupError, OSError, subprocess.CalledProcessError) as error:
         print(f"Setup stopped: {error}", file=sys.stderr)
         return 1

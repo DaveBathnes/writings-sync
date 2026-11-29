@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -33,11 +34,19 @@ def validate_configuration(environment: Mapping[str, str]) -> dict[str, bool]:
     google_service_account = bool(
         environment.get("GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON", "").strip()
     )
-    google_folder_id = bool(environment.get("GOOGLE_DRIVE_FOLDER_ID", "").strip())
+    google_folder_id_value = environment.get("GOOGLE_DRIVE_FOLDER_ID", "").strip()
+    google_folder_id = bool(google_folder_id_value)
     if google_service_account != google_folder_id:
         raise WorkflowConfigurationError(
             "Configure both GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON and "
             "GOOGLE_DRIVE_FOLDER_ID for the Google Drive source."
+        )
+    if google_folder_id and not re.fullmatch(
+        r"[A-Za-z0-9_-]+", google_folder_id_value
+    ):
+        raise WorkflowConfigurationError(
+            "GOOGLE_DRIVE_FOLDER_ID must be the folder ID from the Drive URL "
+            "(the value after /folders/), not a path or full URL."
         )
     google_drive_enabled = google_service_account and google_folder_id
 
