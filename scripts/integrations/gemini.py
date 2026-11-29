@@ -182,9 +182,15 @@ def _gemini_error_summary(error: Exception) -> str:
 class TransientGeminiError(RuntimeError):
     """Signal that a retryable Gemini outage exhausted this run's retry budget."""
 
-    def __init__(self, message: str, status_code: int | None = None):
+    def __init__(
+        self,
+        message: str,
+        status_code: int | None = None,
+        defer_remaining: bool = False,
+    ):
         super().__init__(message)
         self.status_code = status_code
+        self.defer_remaining = defer_remaining
 
 
 def _is_transient_gemini_error(error: Exception) -> bool:
@@ -286,12 +292,14 @@ class GeminiTranscriber:
                         f"{server_delay:g} seconds, so this page is deferred to a "
                         "later run rather than retrying early.",
                         status_code,
+                        defer_remaining=True,
                     ) from error
                 if attempt + 1 == GEMINI_MAX_ATTEMPTS:
                     raise TransientGeminiError(
                         f"Gemini remained unavailable for page {page_number} after "
                         f"{GEMINI_MAX_ATTEMPTS} attempts ({status}: {error_summary}).",
                         status_code,
+                        defer_remaining=(status_code == 429 or server_delay is not None),
                     ) from error
                 delay = max(min(5 * 2**attempt, 60), server_delay or 0)
                 print(

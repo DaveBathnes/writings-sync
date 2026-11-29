@@ -260,7 +260,9 @@ class TranscriptionFormattingTests(unittest.TestCase):
                     {"google": google_module, "google.genai": genai_module},
                 ),
                 patch("scripts.integrations.gemini.time.sleep") as sleep,
-                self.assertRaisesRegex(TransientGeminiError, "3600 seconds"),
+                self.assertRaisesRegex(
+                    TransientGeminiError, "3600 seconds"
+                ) as error,
             ):
                 transcriber.transcribe_page(
                     image_path, 1, "Test note", "Google Drive"
@@ -268,6 +270,7 @@ class TranscriptionFormattingTests(unittest.TestCase):
 
         self.assertEqual(models.generate_content.call_count, 1)
         sleep.assert_not_called()
+        self.assertTrue(error.exception.defer_remaining)
 
     def test_google_sdk_retries_are_disabled_to_avoid_nested_retry_loops(self):
         """Keep the script's bounded retry policy from multiplying SDK retries."""
@@ -463,6 +466,98 @@ class TranscriptionFormattingTests(unittest.TestCase):
                 [(1, "page one"), (2, "page two")],
             )
             self.assertNotIn("_pending_sources", completed_state)
+
+    def test_transient_failure_does_not_skip_other_pdfs(self):
+        """Try later documents after checkpointing a page that hit a temporary 503."""
+        class ServiceUnavailableError(Exception):
+            status_code = 503
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            google_drive = root / "GoogleDrive"
+            google_drive.mkdir()
+            (google_drive / "a-temporarily-unavailable.pdf").write_bytes(b"first PDF")
+            (google_drive / "b-available.pdf").write_bytes(b"second PDF")
+            page_images = [root / "page-001.jpg"]
+            transcriber = Mock()
+            transcriber.transcribe_page.side_effect = [
+                ServiceUnavailableError("Gemini is busy"),
+                "page text",
+            ]
+            build_markdown = Mock(return_value="complete note")
+
+            with (
+                patch("scripts.transcribe_pdfs._render_pdf_pages", return_value=page_images),
+                patch("scripts.transcribe_pdfs.GeminiTranscriber", return_value=transcriber),
+                patch("scripts.transcribe_pdfs._load_google_drive_metadata", return_value={}),
+                patch("scripts.transcribe_pdfs._build_markdown", build_markdown),
+            ):
+                processed = transcribe_pdf_sources(
+                    google_drive,
+                    root / "reMarkable",
+                    None,
+                    root / "Markdown",
+                    "test-key",
+                    "test-model",
+                    include_remarkable=False,
+                )
+
+            state = json.loads(
+                (root / "Markdown" / ".transcription-state.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(processed, 1)
+            self.assertFalse(
+                (root / "Markdown" / "Google Drive" / "a-temporarily-unavailable.md").exists()
+            )
+            self.assertTrue(
+                (root / "Markdown" / "Google Drive" / "b-available.md").exists()
+            )
+            self.assertFalse(
+                state["Google Drive/a-temporarily-unavailable.pdf"]["complete"]
+            )
+            self.assertEqual(state["_pending_sources"], ["Google Drive"])
+
+    def test_server_requested_cooldown_defers_remaining_pdfs(self):
+        """Avoid further Gemini requests when the API requires a longer cooldown."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            google_drive = root / "GoogleDrive"
+            google_drive.mkdir()
+            (google_drive / "a-rate-limited.pdf").write_bytes(b"first PDF")
+            (google_drive / "b-available.pdf").write_bytes(b"second PDF")
+            transcriber = Mock()
+            transcriber.transcribe_page.side_effect = TransientGeminiError(
+                "Gemini asked to retry later", 429, defer_remaining=True
+            )
+
+            with (
+                patch(
+                    "scripts.transcribe_pdfs._render_pdf_pages",
+                    return_value=[root / "page-001.jpg"],
+                ),
+                patch("scripts.transcribe_pdfs.GeminiTranscriber", return_value=transcriber),
+                patch("scripts.transcribe_pdfs._load_google_drive_metadata", return_value={}),
+            ):
+                processed = transcribe_pdf_sources(
+                    google_drive,
+                    root / "reMarkable",
+                    None,
+                    root / "Markdown",
+                    "test-key",
+                    "test-model",
+                    include_remarkable=False,
+                )
+
+            state = json.loads(
+                (root / "Markdown" / ".transcription-state.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(processed, 0)
+            transcriber.transcribe_page.assert_called_once()
+            self.assertEqual(state["_pending_sources"], ["Google Drive"])
 
     def test_non_transient_failure_persists_completed_page_progress(self):
         """Keep successfully transcribed pages recoverable after a hard API error."""

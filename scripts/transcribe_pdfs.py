@@ -370,6 +370,7 @@ def transcribe_pdf_sources(
         active_keys: set[str] = set()
         active_note_paths: set[str] = set()
         active_asset_paths: set[str] = set()
+        source_has_deferred_work = False
         for pdf_path in _find_pdf_files(source_dir):
             if pdf_path.name.casefold().endswith("_remarks.pdf"):
                 continue
@@ -466,6 +467,7 @@ def transcribe_pdf_sources(
                     cached_pages = _load_prior_page_transcriptions(note_path)
 
             page_transcriptions = []
+            transcription_deferred = False
             for page_number, image_path in enumerate(page_images, start=1):
                 page_key = str(page_number)
                 if page_key in cached_pages:
@@ -492,7 +494,12 @@ def transcribe_pdf_sources(
                             "pages": cached_pages,
                         }
                         pending = _pending_sources(state)
-                        pending.update(source_name for source_name, _ in sources)
+                        pending.add(source)
+                        source_has_deferred_work = True
+                        if getattr(error, "defer_remaining", False):
+                            pending.update(
+                                source_name for source_name, _ in sources
+                            )
                         _store_pending_sources(state, pending)
                         _write_json(state_path, state)
                         print(
@@ -500,7 +507,10 @@ def transcribe_pdf_sources(
                             f"{source}/{source_relative.as_posix()} page {page_number}; "
                             "saved completed pages and will resume on a later run."
                         )
-                        return processed
+                        if getattr(error, "defer_remaining", False):
+                            return processed
+                        transcription_deferred = True
+                        break
                     cached_pages[page_key] = text
                     state[cache_key] = {
                         "input_hash": input_hash,
@@ -512,6 +522,9 @@ def transcribe_pdf_sources(
                     }
                     _write_json(state_path, state)
                 page_transcriptions.append((page_number, text))
+
+            if transcription_deferred:
+                continue
 
             note_path.parent.mkdir(parents=True, exist_ok=True)
             markdown = _build_markdown(
@@ -558,8 +571,12 @@ def transcribe_pdf_sources(
             _write_json(state_path, state)
 
         pending = _pending_sources(state)
-        if source in pending:
-            pending.remove(source)
+        source_was_pending = source in pending
+        if source_has_deferred_work:
+            pending.add(source)
+        else:
+            pending.discard(source)
+        if source_was_pending or source_has_deferred_work:
             _store_pending_sources(state, pending)
             _write_json(state_path, state)
 

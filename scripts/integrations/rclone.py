@@ -56,18 +56,26 @@ def create_environment(config_content: str) -> tuple[tempfile.TemporaryDirectory
 
 def _copy(command: list[str], environment: dict[str, str]) -> None:
     """Run an rclone copy and explain the Drive service-account quota failure."""
-    try:
-        result = subprocess.run(
-            command,
-            check=True,
-            capture_output=True,
-            text=True,
-            env=environment,
+    command = [*command, "--progress"]
+    output: list[str] = []
+    with subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        env=environment,
+    ) as process:
+        if process.stdout is not None:
+            for line in process.stdout:
+                print(line, end="", flush=True)
+                output.append(line)
+        return_code = process.wait()
+
+    if return_code:
+        error = subprocess.CalledProcessError(
+            return_code, command, output="".join(output)
         )
-    except subprocess.CalledProcessError as error:
-        details = "\n".join(
-            value for value in (error.stdout, error.stderr) if isinstance(value, str)
-        )
+        details = error.stdout if isinstance(error.stdout, str) else ""
         if "storagequotaexceeded" in details.lower():
             raise RuntimeError(
                 "Google Drive rejected this upload because the rclone remote is "
@@ -79,15 +87,7 @@ def _copy(command: list[str], environment: dict[str, str]) -> None:
                 "a Shared Drive or Workspace domain-wide delegation; sharing a "
                 "My Drive folder as Editor does not provide upload quota."
             ) from error
-        if isinstance(error.stdout, str) and error.stdout:
-            print(error.stdout, end="")
-        if isinstance(error.stderr, str) and error.stderr:
-            print(error.stderr, end="", file=sys.stderr)
-        raise
-    if isinstance(result.stdout, str) and result.stdout:
-        print(result.stdout, end="")
-    if isinstance(result.stderr, str) and result.stderr:
-        print(result.stderr, end="", file=sys.stderr)
+        raise error
 
 
 def restore_outputs(

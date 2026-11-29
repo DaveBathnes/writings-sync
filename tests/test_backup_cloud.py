@@ -1,17 +1,53 @@
 """Tests for restoring and publishing archive folders to configured destinations."""
 
 import base64
+import io
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+from scripts.integrations.rclone import _copy
 from scripts.publish_outputs import publish_outputs, restore_outputs
+
+
+class FakeRcloneProcess:
+    """Provide deterministic output for a mocked rclone child process."""
+
+    def __init__(self, output: str = "", return_code: int = 0):
+        self.stdout = io.StringIO(output)
+        self.return_code = return_code
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return False
+
+    def wait(self):
+        return self.return_code
 
 
 class OutputPublishingTests(unittest.TestCase):
     """Verify output configuration and cloud/GitHub transfer behavior."""
+
+    @patch("scripts.integrations.rclone.subprocess.run")
+    @patch("scripts.integrations.rclone.subprocess.Popen")
+    def test_rclone_copy_streams_progress_while_running(self, popen, run):
+        """Show rclone transfer output as it arrives instead of after completion."""
+
+        popen.return_value = FakeRcloneProcess("Transferred: 1 MiB / 1 MiB\n")
+        output = io.StringIO()
+
+        with redirect_stdout(output):
+            _copy(["rclone", "copy", "source", "remote"], {})
+
+        self.assertIn("Transferred: 1 MiB / 1 MiB", output.getvalue())
+        self.assertIn("--progress", popen.call_args.args[0])
+        self.assertFalse(popen.call_args.kwargs["stdout"] is None)
+        run.assert_not_called()
 
     def test_publishes_all_output_directories_to_each_configured_remote(self):
         """Publish each existing output folder to both configured remotes."""
@@ -22,8 +58,9 @@ class OutputPublishingTests(unittest.TestCase):
 
             with (
                 patch("scripts.publish_outputs.shutil.which", return_value="rclone"),
-                patch("scripts.publish_outputs.subprocess.run") as run,
+                patch("scripts.integrations.rclone.subprocess.Popen") as popen,
             ):
+                popen.side_effect = lambda *_args, **_kwargs: FakeRcloneProcess()
                 count = publish_outputs(
                     source_root,
                     "gdrive:My writings",
@@ -32,7 +69,8 @@ class OutputPublishingTests(unittest.TestCase):
                 )
 
         self.assertEqual(count, 8)
-        destinations = [call.args[0][3] for call in run.call_args_list]
+        commands = [call.args[0] for call in popen.call_args_list]
+        destinations = [command[3] for command in commands]
         self.assertEqual(
             destinations,
             [
@@ -46,12 +84,14 @@ class OutputPublishingTests(unittest.TestCase):
                 "onedrive:Documents/My writings/GoogleDrive",
             ],
         )
-        self.assertTrue(all(call.kwargs["check"] for call in run.call_args_list))
         self.assertTrue(
-            all(call.args[0][1] == "copy" for call in run.call_args_list)
+            all(command[1] == "copy" for command in commands)
         )
         self.assertTrue(
-            all("--delete" not in call.args[0] for call in run.call_args_list)
+            all("--delete" not in command for command in commands)
+        )
+        self.assertTrue(
+            all("--progress" in command for command in commands)
         )
 
     def test_skips_output_directories_that_do_not_exist(self):
@@ -61,8 +101,9 @@ class OutputPublishingTests(unittest.TestCase):
             (source_root / "Raw").mkdir()
             with (
                 patch("scripts.publish_outputs.shutil.which", return_value="rclone"),
-                patch("scripts.publish_outputs.subprocess.run") as run,
+                patch("scripts.integrations.rclone.subprocess.Popen") as popen,
             ):
+                popen.side_effect = lambda *_args, **_kwargs: FakeRcloneProcess()
                 count = publish_outputs(
                     source_root,
                     "gdrive:Writings",
@@ -71,7 +112,7 @@ class OutputPublishingTests(unittest.TestCase):
                 )
 
         self.assertEqual(count, 1)
-        run.assert_called_once()
+        popen.assert_called_once()
 
     def test_publishes_google_drive_archive_to_custom_folder(self):
         """Publish the Google Drive archive under its configured folder name."""
@@ -80,8 +121,9 @@ class OutputPublishingTests(unittest.TestCase):
             (source_root / "Boox").mkdir()
             with (
                 patch("scripts.publish_outputs.shutil.which", return_value="rclone"),
-                patch("scripts.publish_outputs.subprocess.run") as run,
+                patch("scripts.integrations.rclone.subprocess.Popen") as popen,
             ):
+                popen.side_effect = lambda *_args, **_kwargs: FakeRcloneProcess()
                 count = publish_outputs(
                     source_root,
                     "gdrive:Writings",
@@ -91,7 +133,7 @@ class OutputPublishingTests(unittest.TestCase):
                 )
 
         self.assertEqual(count, 1)
-        self.assertEqual(run.call_args.args[0][3], "gdrive:Writings/Boox")
+        self.assertEqual(popen.call_args.args[0][3], "gdrive:Writings/Boox")
 
     def test_publishes_only_requested_managed_output_directories(self):
         """Avoid syncing unrelated managed folders after a source-specific update."""
@@ -102,8 +144,9 @@ class OutputPublishingTests(unittest.TestCase):
 
             with (
                 patch("scripts.publish_outputs.shutil.which", return_value="rclone"),
-                patch("scripts.publish_outputs.subprocess.run") as run,
+                patch("scripts.integrations.rclone.subprocess.Popen") as popen,
             ):
+                popen.side_effect = lambda *_args, **_kwargs: FakeRcloneProcess()
                 count = publish_outputs(
                     source_root,
                     "gdrive:Writings",
@@ -115,7 +158,7 @@ class OutputPublishingTests(unittest.TestCase):
 
         self.assertEqual(count, 2)
         self.assertEqual(
-            [call.args[0][3] for call in run.call_args_list],
+            [call.args[0][3] for call in popen.call_args_list],
             ["gdrive:Writings/Markdown", "gdrive:Writings/Boox"],
         )
 
@@ -182,7 +225,10 @@ class OutputPublishingTests(unittest.TestCase):
             )
             with (
                 patch("scripts.publish_outputs.shutil.which", return_value="rclone"),
-                patch("scripts.publish_outputs.subprocess.run", side_effect=error),
+                patch(
+                    "scripts.integrations.rclone.subprocess.Popen",
+                    return_value=FakeRcloneProcess(error.stderr, error.returncode),
+                ),
                 self.assertRaisesRegex(RuntimeError, "Google OAuth.*Shared Drive"),
             ):
                 publish_outputs(
@@ -322,15 +368,6 @@ class OutputPublishingTests(unittest.TestCase):
             events = []
 
             def run(command, **kwargs):
-                if command[0] == "rclone":
-                    events.append("cloud")
-                    raise subprocess.CalledProcessError(
-                        1,
-                        command,
-                        stderr=(
-                            "Google Drive storageQuotaExceeded: no service-account quota"
-                        ),
-                    )
                 if command[1:3] == ["clone", "--depth=1"]:
                     repository_path = Path(command[-1])
                     repository_path.mkdir()
@@ -347,9 +384,20 @@ class OutputPublishingTests(unittest.TestCase):
                     return subprocess.CompletedProcess(command, 1)
                 return subprocess.CompletedProcess(command, 0)
 
+            def run_rclone(_command, **_kwargs):
+                events.append("cloud")
+                return FakeRcloneProcess(
+                    "Google Drive storageQuotaExceeded: no service-account quota\n",
+                    1,
+                )
+
             with (
                 patch("scripts.publish_outputs.shutil.which", return_value="git"),
                 patch("scripts.publish_outputs.subprocess.run", side_effect=run),
+                patch(
+                    "scripts.integrations.rclone.subprocess.Popen",
+                    side_effect=run_rclone,
+                ),
                 self.assertRaisesRegex(RuntimeError, "Google OAuth.*Shared Drive"),
             ):
                 publish_outputs(
