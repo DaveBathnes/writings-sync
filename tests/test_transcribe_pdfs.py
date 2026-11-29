@@ -2,13 +2,18 @@
 
 import hashlib
 import json
+import os
+import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from scripts.transcribe_pdfs import (
+    GeminiTranscriber,
     _build_transcription_prompt,
+    _gemini_request_interval_seconds,
     _load_google_drive_metadata,
     format_page_transcriptions,
     transcribe_pdf_sources,
@@ -38,6 +43,314 @@ class TranscriptionFormattingTests(unittest.TestCase):
         self.assertIn("Do not repeat keyboard-entered text or printed PDF text", remarkable_prompt)
         self.assertIn("all meaningful readable text, including printed text", google_drive_prompt)
         self.assertIn("handwriting, annotations, labels", google_drive_prompt)
+
+    def test_gemini_request_interval_defaults_and_can_be_configured(self):
+        """Use a conservative default while allowing project-specific pacing."""
+        with patch.dict(
+            os.environ, {"GEMINI_MIN_REQUEST_INTERVAL_SECONDS": ""}
+        ):
+            self.assertEqual(_gemini_request_interval_seconds(), 12)
+
+        with patch.dict(
+            os.environ, {"GEMINI_MIN_REQUEST_INTERVAL_SECONDS": "30"}
+        ):
+            self.assertEqual(_gemini_request_interval_seconds(), 30)
+
+        for invalid_value in ("not-a-number", "0", "-1", "inf"):
+            with self.subTest(value=invalid_value), patch.dict(
+                os.environ,
+                {"GEMINI_MIN_REQUEST_INTERVAL_SECONDS": invalid_value},
+            ), self.assertRaisesRegex(
+                ValueError, "must be a positive number of seconds"
+            ):
+                _gemini_request_interval_seconds()
+
+    def test_gemini_page_requests_are_spaced_by_the_configured_interval(self):
+        """Ensure successive page API calls cannot form an unpaced burst."""
+        genai_types = types.ModuleType("google.genai.types")
+        genai_types.Part = types.SimpleNamespace(
+            from_bytes=Mock(return_value="image-part")
+        )
+        genai_module = types.ModuleType("google.genai")
+        genai_module.types = genai_types
+        google_module = types.ModuleType("google")
+        google_module.__path__ = []
+        google_module.genai = genai_module
+        clock = types.SimpleNamespace(now=0.0, request_starts=[], sleeps=[])
+
+        def fake_sleep(seconds):
+            clock.sleeps.append(seconds)
+            clock.now += seconds
+
+        def generate_content(**_kwargs):
+            clock.request_starts.append(clock.now)
+            return types.SimpleNamespace(text="transcribed")
+
+        models = Mock()
+        models.generate_content.side_effect = generate_content
+        transcriber = GeminiTranscriber.__new__(GeminiTranscriber)
+        transcriber.client = types.SimpleNamespace(models=models)
+        transcriber.model = "test-model"
+        transcriber.request_interval_seconds = 12
+        transcriber._last_request_started_at = None
+
+        with tempfile.TemporaryDirectory() as temporary:
+            image_path = Path(temporary) / "page.jpg"
+            image_path.write_bytes(b"page image")
+            with (
+                patch.dict(
+                    sys.modules,
+                    {"google": google_module, "google.genai": genai_module},
+                ),
+                patch(
+                    "scripts.transcribe_pdfs.time.monotonic",
+                    side_effect=lambda: clock.now,
+                ),
+                patch(
+                    "scripts.transcribe_pdfs.time.sleep", side_effect=fake_sleep
+                ),
+            ):
+                transcriber.transcribe_page(image_path, 1, "Test", "Google Drive")
+                transcriber.transcribe_page(image_path, 2, "Test", "Google Drive")
+
+        self.assertEqual(clock.request_starts, [0, 12])
+        self.assertEqual(clock.sleeps, [12])
+
+    def test_gemini_retries_a_transient_503_beyond_the_short_initial_retry_window(self):
+        """Recover when Gemini's temporary overload lasts longer than a few seconds."""
+        class ServiceUnavailableError(Exception):
+            status_code = 503
+
+        genai_types = types.ModuleType("google.genai.types")
+        genai_types.Part = types.SimpleNamespace(
+            from_bytes=Mock(return_value="image-part")
+        )
+        genai_module = types.ModuleType("google.genai")
+        genai_module.types = genai_types
+        google_module = types.ModuleType("google")
+        google_module.__path__ = []
+        google_module.genai = genai_module
+
+        with tempfile.TemporaryDirectory() as temporary:
+            image_path = Path(temporary) / "page.jpg"
+            image_path.write_bytes(b"page image")
+            models = Mock()
+            models.generate_content.side_effect = [
+                ServiceUnavailableError("busy") for _ in range(4)
+            ] + [types.SimpleNamespace(text="transcribed")]
+            transcriber = GeminiTranscriber.__new__(GeminiTranscriber)
+            transcriber.client = types.SimpleNamespace(models=models)
+            transcriber.model = "test-model"
+            transcriber.request_interval_seconds = 0
+
+            with (
+                patch.dict(
+                    sys.modules,
+                    {"google": google_module, "google.genai": genai_module},
+                ),
+                patch("scripts.transcribe_pdfs.time.sleep"),
+            ):
+                transcription = transcriber.transcribe_page(
+                    image_path, 1, "Test note", "Google Drive"
+                )
+
+        self.assertEqual(transcription, "transcribed")
+        self.assertEqual(models.generate_content.call_count, 5)
+
+    def test_google_sdk_retries_are_disabled_to_avoid_nested_retry_loops(self):
+        """Keep the script's bounded retry policy from multiplying SDK retries."""
+        genai_types = types.ModuleType("google.genai.types")
+        retry_options = Mock(return_value="single-attempt-retries")
+        http_options = Mock(return_value="http-options")
+        genai_types.HttpRetryOptions = retry_options
+        genai_types.HttpOptions = http_options
+        genai_module = types.ModuleType("google.genai")
+        genai_module.types = genai_types
+        genai_module.Client = Mock(return_value="client")
+        google_module = types.ModuleType("google")
+        google_module.__path__ = []
+        google_module.genai = genai_module
+
+        with (
+            patch.dict(
+                sys.modules,
+                {"google": google_module, "google.genai": genai_module},
+            ),
+            patch.dict(
+                os.environ, {"GEMINI_MIN_REQUEST_INTERVAL_SECONDS": "30"}
+            ),
+        ):
+            transcriber = GeminiTranscriber("api-key", "test-model")
+
+        retry_options.assert_called_once_with(attempts=1)
+        http_options.assert_called_once_with(
+            retry_options="single-attempt-retries"
+        )
+        genai_module.Client.assert_called_once_with(
+            api_key="api-key", http_options="http-options"
+        )
+        self.assertEqual(transcriber.model, "test-model")
+        self.assertEqual(transcriber.request_interval_seconds, 30)
+
+    def test_gemini_does_not_retry_a_permanent_bad_request(self):
+        """Fail promptly for request errors instead of retrying invalid input."""
+        class BadRequestError(Exception):
+            status_code = 400
+
+        genai_types = types.ModuleType("google.genai.types")
+        genai_types.Part = types.SimpleNamespace(
+            from_bytes=Mock(return_value="image-part")
+        )
+        genai_module = types.ModuleType("google.genai")
+        genai_module.types = genai_types
+        google_module = types.ModuleType("google")
+        google_module.__path__ = []
+        google_module.genai = genai_module
+        models = Mock()
+        models.generate_content.side_effect = BadRequestError("invalid request")
+        transcriber = GeminiTranscriber.__new__(GeminiTranscriber)
+        transcriber.client = types.SimpleNamespace(models=models)
+        transcriber.model = "test-model"
+        transcriber.request_interval_seconds = 0
+
+        with tempfile.TemporaryDirectory() as temporary:
+            image_path = Path(temporary) / "page.jpg"
+            image_path.write_bytes(b"page image")
+            with (
+                patch.dict(
+                    sys.modules,
+                    {"google": google_module, "google.genai": genai_module},
+                ),
+                patch("scripts.transcribe_pdfs.time.sleep") as sleep,
+                self.assertRaises(BadRequestError),
+            ):
+                transcriber.transcribe_page(
+                    image_path, 1, "Test note", "Google Drive"
+                )
+
+        self.assertEqual(models.generate_content.call_count, 1)
+        sleep.assert_not_called()
+
+    def test_gemini_retries_a_transient_http_transport_error(self):
+        """Retry connection errors after disabling the SDK's own retry loop."""
+        class ConnectError(Exception):
+            pass
+
+        genai_types = types.ModuleType("google.genai.types")
+        genai_types.Part = types.SimpleNamespace(
+            from_bytes=Mock(return_value="image-part")
+        )
+        genai_module = types.ModuleType("google.genai")
+        genai_module.types = genai_types
+        google_module = types.ModuleType("google")
+        google_module.__path__ = []
+        google_module.genai = genai_module
+        models = Mock()
+        models.generate_content.side_effect = [
+            ConnectError("connection reset"),
+            types.SimpleNamespace(text="transcribed"),
+        ]
+        transcriber = GeminiTranscriber.__new__(GeminiTranscriber)
+        transcriber.client = types.SimpleNamespace(models=models)
+        transcriber.model = "test-model"
+        transcriber.request_interval_seconds = 0
+
+        with tempfile.TemporaryDirectory() as temporary:
+            image_path = Path(temporary) / "page.jpg"
+            image_path.write_bytes(b"page image")
+            with (
+                patch.dict(
+                    sys.modules,
+                    {"google": google_module, "google.genai": genai_module},
+                ),
+                patch("scripts.transcribe_pdfs.time.sleep") as sleep,
+            ):
+                transcription = transcriber.transcribe_page(
+                    image_path, 1, "Test note", "Google Drive"
+                )
+
+        self.assertEqual(transcription, "transcribed")
+        self.assertEqual(models.generate_content.call_count, 2)
+        sleep.assert_called_once_with(5)
+
+    def test_transient_failure_saves_page_progress_for_the_next_run(self):
+        """Resume at the failed page instead of paying to transcribe completed pages again."""
+        class ServiceUnavailableError(Exception):
+            status_code = 503
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            google_drive = root / "GoogleDrive"
+            google_drive.mkdir()
+            (google_drive / "Today.pdf").write_bytes(b"two-page PDF")
+            remarkable = root / "reMarkable"
+            output = root / "Markdown"
+            page_images = [root / "page-001.jpg", root / "page-002.jpg"]
+            first_run = Mock()
+            first_run.transcribe_page.side_effect = [
+                "page one",
+                ServiceUnavailableError("Gemini is busy"),
+            ]
+
+            with (
+                patch(
+                    "scripts.transcribe_pdfs._render_pdf_pages",
+                    return_value=page_images,
+                ),
+                patch("scripts.transcribe_pdfs.GeminiTranscriber", return_value=first_run),
+                patch("scripts.transcribe_pdfs._load_google_drive_metadata", return_value={}),
+                patch("scripts.transcribe_pdfs._build_markdown", return_value="complete note"),
+            ):
+                first_processed = transcribe_pdf_sources(
+                    google_drive,
+                    remarkable,
+                    None,
+                    output,
+                    "test-key",
+                    "test-model",
+                    include_remarkable=False,
+                )
+
+            state_path = output / ".transcription-state.json"
+            partial_state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(first_processed, 0)
+            self.assertFalse((output / "Google Drive" / "Today.md").exists())
+            self.assertEqual(
+                partial_state["Google Drive/Today.pdf"]["pages"],
+                {"1": "page one"},
+            )
+            self.assertEqual(partial_state["_pending_sources"], ["Google Drive"])
+
+            second_run = Mock()
+            second_run.transcribe_page.return_value = "page two"
+            build_markdown = Mock(return_value="complete note")
+            with (
+                patch(
+                    "scripts.transcribe_pdfs._render_pdf_pages",
+                    return_value=page_images,
+                ),
+                patch("scripts.transcribe_pdfs.GeminiTranscriber", return_value=second_run),
+                patch("scripts.transcribe_pdfs._load_google_drive_metadata", return_value={}),
+                patch("scripts.transcribe_pdfs._build_markdown", build_markdown),
+            ):
+                second_processed = transcribe_pdf_sources(
+                    google_drive,
+                    remarkable,
+                    None,
+                    output,
+                    "test-key",
+                    "test-model",
+                    include_remarkable=False,
+                )
+
+            completed_state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertEqual(second_processed, 1)
+            self.assertEqual(second_run.transcribe_page.call_count, 1)
+            self.assertEqual(
+                build_markdown.call_args.args[5],
+                [(1, "page one"), (2, "page two")],
+            )
+            self.assertNotIn("_pending_sources", completed_state)
 
     def test_inserts_page_separators_and_keeps_empty_pages(self):
         """Include a separator for each page and identify pages without readable text."""

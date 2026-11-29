@@ -6,12 +6,52 @@ import argparse
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import shutil
 import time
 from pathlib import Path, PurePosixPath
 from typing import Any
+
+
+PENDING_SOURCES_KEY = "_pending_sources"
+GEMINI_MAX_ATTEMPTS = 5
+DEFAULT_GEMINI_REQUEST_INTERVAL_SECONDS = 12.0
+GEMINI_REQUEST_INTERVAL_ENV = "GEMINI_MIN_REQUEST_INTERVAL_SECONDS"
+TRANSIENT_GEMINI_NETWORK_ERROR_NAMES = frozenset(
+    {
+        "ConnectError",
+        "ConnectTimeout",
+        "NetworkError",
+        "PoolTimeout",
+        "ProxyError",
+        "ReadError",
+        "ReadTimeout",
+        "RemoteProtocolError",
+        "TimeoutException",
+        "WriteError",
+        "WriteTimeout",
+    }
+)
+
+
+def _gemini_request_interval_seconds() -> float:
+    """Return the configured minimum spacing between Gemini API requests."""
+    configured = os.environ.get(GEMINI_REQUEST_INTERVAL_ENV, "").strip()
+    if not configured:
+        return DEFAULT_GEMINI_REQUEST_INTERVAL_SECONDS
+    try:
+        interval = float(configured)
+    except ValueError as exc:
+        raise ValueError(
+            f"{GEMINI_REQUEST_INTERVAL_ENV} must be a positive number of seconds."
+        ) from exc
+    if not math.isfinite(interval) or interval <= 0:
+        raise ValueError(
+            f"{GEMINI_REQUEST_INTERVAL_ENV} must be a positive number of seconds."
+        )
+    return interval
 
 
 def _safe_component(value: str) -> str:
@@ -59,7 +99,7 @@ def format_page_transcriptions(pages: list[tuple[int, str]]) -> str:
 def _render_pdf_pages(pdf_path: Path, image_dir: Path, dpi: int = 144) -> list[Path]:
     """Render each PDF page as a JPEG image and return the generated image paths."""
     try:
-        import fitz
+        import pymupdf as fitz
         from PIL import Image
     except ImportError as exc:
         raise RuntimeError("Install the packages listed in requirements.txt") from exc
@@ -135,6 +175,41 @@ def _build_transcription_prompt(page_number: int, title: str, source: str) -> st
     )
 
 
+def _gemini_status_code(error: Exception) -> int | None:
+    """Return an HTTP status from a Google GenAI error when available."""
+    candidates = (error, getattr(error, "response", None))
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        for attribute in ("status_code", "code"):
+            value = getattr(candidate, attribute, None)
+            try:
+                status_code = int(value)
+            except (TypeError, ValueError):
+                continue
+            if status_code in {408, 429} or 500 <= status_code < 600:
+                return status_code
+    return None
+
+
+def _is_transient_gemini_error(error: Exception) -> bool:
+    """Limit retries and resumable handling to transient service/network errors."""
+    return (
+        isinstance(error, TransientGeminiError)
+        or _gemini_status_code(error) is not None
+        or isinstance(error, (ConnectionError, TimeoutError))
+        or error.__class__.__name__ in TRANSIENT_GEMINI_NETWORK_ERROR_NAMES
+    )
+
+
+class TransientGeminiError(RuntimeError):
+    """Signal that a retryable Gemini outage exhausted this run's retry budget."""
+
+    def __init__(self, message: str, status_code: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+
+
 class GeminiTranscriber:
     """Send rendered note pages to Gemini and return their Markdown transcriptions."""
 
@@ -144,10 +219,40 @@ class GeminiTranscriber:
             raise RuntimeError("Set GEMINI_API_KEY to transcribe new or updated PDFs.")
         try:
             from google import genai
+            from google.genai import types
         except ImportError as exc:
             raise RuntimeError("Install the packages listed in requirements.txt") from exc
-        self.client = genai.Client(api_key=api_key)
+        self.client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(
+                retry_options=types.HttpRetryOptions(attempts=1)
+            ),
+        )
         self.model = model
+        self.request_interval_seconds = _gemini_request_interval_seconds()
+        self._last_request_started_at: float | None = None
+        print(
+            "Gemini request pacing: at least "
+            f"{self.request_interval_seconds:g} seconds between requests."
+        )
+
+    def _wait_for_request_slot(self) -> None:
+        """Keep every API attempt at least the configured interval apart."""
+        interval = getattr(
+            self,
+            "request_interval_seconds",
+            DEFAULT_GEMINI_REQUEST_INTERVAL_SECONDS,
+        )
+        if interval <= 0:
+            return
+        now = time.monotonic()
+        last_started = getattr(self, "_last_request_started_at", None)
+        if last_started is not None:
+            remaining = interval - (now - last_started)
+            if remaining > 0:
+                time.sleep(remaining)
+                now = time.monotonic()
+        self._last_request_started_at = now
 
     def transcribe_page(
         self, image_path: Path, page_number: int, title: str, source: str
@@ -162,7 +267,8 @@ class GeminiTranscriber:
         image_part = types.Part.from_bytes(
             data=image_path.read_bytes(), mime_type="image/jpeg"
         )
-        for attempt in range(4):
+        for attempt in range(GEMINI_MAX_ATTEMPTS):
+            self._wait_for_request_slot()
             try:
                 response = self.client.models.generate_content(
                     model=self.model,
@@ -172,10 +278,23 @@ class GeminiTranscriber:
                 if not text:
                     raise RuntimeError(f"Gemini returned no transcription for page {page_number}")
                 return text
-            except Exception:
-                if attempt == 3:
+            except Exception as error:
+                if not _is_transient_gemini_error(error):
                     raise
-                time.sleep(2**attempt)
+                status_code = _gemini_status_code(error)
+                if attempt + 1 == GEMINI_MAX_ATTEMPTS:
+                    raise TransientGeminiError(
+                        f"Gemini remained unavailable for page {page_number} "
+                        f"after {GEMINI_MAX_ATTEMPTS} attempts.",
+                        status_code,
+                    ) from error
+                delay = min(5 * 2**attempt, 60)
+                print(
+                    f"Gemini returned a transient error for page {page_number} "
+                    f"(attempt {attempt + 1}/{GEMINI_MAX_ATTEMPTS}); "
+                    f"retrying in {delay} seconds."
+                )
+                time.sleep(delay)
         raise RuntimeError(f"Gemini failed to transcribe page {page_number}")
 
 
@@ -224,6 +343,22 @@ def _write_json(path: Path, value: dict[str, Any]) -> None:
     temporary = path.with_name(path.name + ".tmp")
     temporary.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(temporary, path)
+
+
+def _pending_sources(state: dict[str, Any]) -> set[str]:
+    """Read source names whose transcription must be retried on a later run."""
+    pending = state.get(PENDING_SOURCES_KEY, [])
+    if not isinstance(pending, list):
+        return set()
+    return {source for source in pending if source in {"reMarkable", "Google Drive"}}
+
+
+def _store_pending_sources(state: dict[str, Any], pending: set[str]) -> None:
+    """Persist or clear the source-level retry marker in the transcription cache."""
+    if pending:
+        state[PENDING_SOURCES_KEY] = sorted(pending)
+    else:
+        state.pop(PENDING_SOURCES_KEY, None)
 
 
 def _remove_stale_note_files(
@@ -349,7 +484,7 @@ def transcribe_pdf_sources(
     state_path = output_dir / ".transcription-state.json"
     try:
         state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
-    except json.JSONDecodeError:
+    except (OSError, json.JSONDecodeError):
         state = {}
     if not isinstance(state, dict):
         state = {}
@@ -398,6 +533,8 @@ def transcribe_pdf_sources(
             active_keys.add(cache_key)
             input_hash = cache_input.hexdigest()
             previous = state.get(cache_key, {})
+            if not isinstance(previous, dict):
+                previous = {}
             image_relative = _safe_relative_path(source_relative).with_suffix("")
             image_dir = output_dir / "assets" / source / image_relative
             active_note_paths.add(note_path.relative_to(output_dir).as_posix().casefold())
@@ -405,25 +542,62 @@ def transcribe_pdf_sources(
             if (
                 previous.get("input_hash") == input_hash
                 and previous.get("model") == model
+                and previous.get("complete", True)
                 and note_path.is_file()
             ):
                 continue
 
-            if transcriber is None:
-                transcriber = GeminiTranscriber(api_key, model)
             page_images = _render_pdf_pages(pdf_path, image_dir)
-            page_transcriptions = [
-                (
-                    page_number,
-                    transcriber.transcribe_page(
-                        image_path,
-                        page_number,
-                        str(native_metadata.get("title") or pdf_path.stem),
-                        source,
-                    ),
-                )
-                for page_number, image_path in enumerate(page_images, start=1)
-            ]
+            cached_pages = {}
+            previous_pages = previous.get("pages", {})
+            if (
+                previous.get("input_hash") == input_hash
+                and previous.get("model") == model
+                and isinstance(previous_pages, dict)
+            ):
+                cached_pages = {
+                    str(page): text
+                    for page, text in previous_pages.items()
+                    if isinstance(text, str)
+                }
+
+            page_transcriptions = []
+            for page_number, image_path in enumerate(page_images, start=1):
+                page_key = str(page_number)
+                if page_key in cached_pages:
+                    text = cached_pages[page_key]
+                else:
+                    if transcriber is None:
+                        transcriber = GeminiTranscriber(api_key, model)
+                    try:
+                        text = transcriber.transcribe_page(
+                            image_path,
+                            page_number,
+                            str(native_metadata.get("title") or pdf_path.stem),
+                            source,
+                        )
+                    except Exception as error:
+                        if not _is_transient_gemini_error(error):
+                            raise
+                        state[cache_key] = {
+                            "input_hash": input_hash,
+                            "model": model,
+                            "complete": False,
+                            "pages": cached_pages,
+                        }
+                        pending = _pending_sources(state)
+                        pending.update(source_name for source_name, _ in sources)
+                        _store_pending_sources(state, pending)
+                        _write_json(state_path, state)
+                        print(
+                            f"Gemini is temporarily unavailable for "
+                            f"{source}/{source_relative.as_posix()} page {page_number}; "
+                            "saved completed pages and will resume on a later run."
+                        )
+                        return processed
+                    cached_pages[page_key] = text
+                page_transcriptions.append((page_number, text))
+
             note_path.parent.mkdir(parents=True, exist_ok=True)
             markdown = _build_markdown(
                 str(native_metadata.get("title") or pdf_path.stem),
@@ -460,6 +634,12 @@ def transcribe_pdf_sources(
             active_note_paths,
             active_asset_paths,
         ):
+            _write_json(state_path, state)
+
+        pending = _pending_sources(state)
+        if source in pending:
+            pending.remove(source)
+            _store_pending_sources(state, pending)
             _write_json(state_path, state)
 
     return processed

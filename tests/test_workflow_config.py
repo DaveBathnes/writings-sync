@@ -25,7 +25,17 @@ class WorkflowConfigurationTests(unittest.TestCase):
         self.assertNotIn("run: |", workflow)
         self.assertIn("scripts/run_pipeline.py validate", workflow)
         self.assertIn("scripts/run_pipeline.py sync", workflow)
-        self.assertIn("scripts/run_pipeline.py process", workflow)
+        self.assertIn("scripts/run_pipeline.py render", workflow)
+        self.assertIn("scripts/run_pipeline.py transcribe", workflow)
+        self.assertIn("scripts/run_pipeline.py publish", workflow)
+        self.assertNotIn("scripts/run_pipeline.py process", workflow)
+        self.assertIn("REMARKABLE_DEVICE_MAP", workflow)
+        self.assertIn("REMARKABLE_DEFAULT_DEVICE", workflow)
+        self.assertIn(
+            "GEMINI_MIN_REQUEST_INTERVAL_SECONDS: "
+            "${{ vars.GEMINI_MIN_REQUEST_INTERVAL_SECONDS }}",
+            workflow,
+        )
         self.assertIn("OUTPUT_GITHUB_REPOSITORY", workflow)
         self.assertIn("OUTPUT_GITHUB_TOKEN", workflow)
         self.assertIn("RCLONE_CONFIGURED", workflow)
@@ -49,12 +59,18 @@ class WorkflowConfigurationTests(unittest.TestCase):
         cache_setup = workflow.index(
             "uses: DeterminateSystems/magic-nix-cache-action@"
         )
-        process_notes = workflow.index("run: python scripts/run_pipeline.py process")
+        render_notes = workflow.index("run: python scripts/run_pipeline.py render")
+        transcribe_notes = workflow.index(
+            "run: python scripts/run_pipeline.py transcribe"
+        )
+        publish_notes = workflow.index("run: python scripts/run_pipeline.py publish")
 
         self.assertLess(nix_setup, cache_setup)
-        self.assertLess(cache_setup, process_notes)
+        self.assertLess(cache_setup, render_notes)
+        self.assertLess(render_notes, transcribe_notes)
+        self.assertLess(transcribe_notes, publish_notes)
         self.assertIn(
-            "if: env.REMARKABLE_SOURCE_CHANGED == 'true'\n"
+            "if: env.REMARKABLE_RENDER_REQUIRED == 'true'\n"
             "        uses: DeterminateSystems/magic-nix-cache-action@",
             workflow,
         )
