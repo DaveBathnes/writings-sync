@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from scripts.run_pipeline import (
     RMAPI_REVISION,
+    REMARKS_REVISION,
     WorkflowConfigurationError,
     _prepare_rmapi,
     _render_remarks,
@@ -17,6 +18,13 @@ from scripts.run_pipeline import (
 
 class PipelineConfigurationTests(unittest.TestCase):
     """Check valid source/output combinations and reject incomplete settings."""
+
+    def test_remarks_revision_uses_glibc_compatible_dependencies(self):
+        """Keep the renderer on the last revision with GLIBC-compatible wheels."""
+        self.assertEqual(
+            REMARKS_REVISION,
+            "35c477eca23e0b22646778a7fbaccaa954fa5677",
+        )
 
     def test_remarks_runs_the_image_tag_reported_by_docker_load(self):
         """Use Nix's generated local image tag instead of assuming latest exists."""

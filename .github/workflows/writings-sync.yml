@@ -15,6 +15,9 @@ permissions:
 jobs:
   sync-docs:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
     env:
       GOOGLE_DRIVE_OUTPUT_DIR: ${{ secrets.GOOGLE_DRIVE_OUTPUT_DIR }}
 
@@ -79,6 +82,10 @@ jobs:
       - name: Set up Nix for Remarks
         if: env.REMARKABLE_SOURCE_CHANGED == 'true'
         uses: DeterminateSystems/nix-installer-action@v23
+
+      - name: Cache Nix build outputs
+        if: env.REMARKABLE_SOURCE_CHANGED == 'true'
+        uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
 
       - name: Process changed notes and publish outputs
         env:

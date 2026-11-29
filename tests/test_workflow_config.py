@@ -18,6 +18,7 @@ class WorkflowConfigurationTests(unittest.TestCase):
 
         self.assertIn("name: writings-sync", workflow)
         self.assertIn("contents: read", workflow)
+        self.assertIn("id-token: write", workflow)
         self.assertNotIn("contents: write", workflow)
         self.assertNotIn("git add", workflow)
         self.assertNotIn("git push", workflow)
@@ -32,6 +33,31 @@ class WorkflowConfigurationTests(unittest.TestCase):
         self.assertIn("RMAPI_CONFIG_YAML", workflow)
         self.assertIn('cron: "*/30 * * * *"', workflow)
         self.assertIn("group: writings-sync", workflow)
+
+    def test_nix_build_cache_runs_after_nix_setup_for_changed_remarkable_sources(self):
+        """Reuse renderer build outputs across changed-note workflow runs."""
+        workflow = (
+            Path(__file__).parents[1]
+            / ".github"
+            / "workflows"
+            / "writings-sync.yml"
+        ).read_text(encoding="utf-8")
+
+        nix_setup = workflow.index(
+            "uses: DeterminateSystems/nix-installer-action@v23"
+        )
+        cache_setup = workflow.index(
+            "uses: DeterminateSystems/magic-nix-cache-action@"
+        )
+        process_notes = workflow.index("run: python scripts/run_pipeline.py process")
+
+        self.assertLess(nix_setup, cache_setup)
+        self.assertLess(cache_setup, process_notes)
+        self.assertIn(
+            "if: env.REMARKABLE_SOURCE_CHANGED == 'true'\n"
+            "        uses: DeterminateSystems/magic-nix-cache-action@",
+            workflow,
+        )
 
 
 if __name__ == "__main__":

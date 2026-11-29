@@ -18,7 +18,8 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 RMAPI_REPOSITORY = "https://github.com/ddvk/rmapi.git"
 RMAPI_REVISION = "aa60dac8a8dbb1b4eb6a25f2caf2f3daea573373"
 REMARKS_REPOSITORY = "https://github.com/Scrybbling-together/remarks.git"
-REMARKS_REVISION = "2b0caff897bb0d6dda57f6dc1b0e2fb08f73f051"
+# Later revisions use rm-lines-sys wheels requiring GLIBC 2.43; this image has 2.42.
+REMARKS_REVISION = "35c477eca23e0b22646778a7fbaccaa954fa5677"
 REMARKABLE_PLUGIN_REPOSITORY = (
     "https://github.com/TimDommett/Remarkable-Sync---Obsidian-Plugin.git"
 )
