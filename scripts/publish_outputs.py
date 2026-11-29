@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -165,6 +166,102 @@ def _copy_archive_directories(
     return copied
 
 
+def _publish_github_outputs(
+    source_root: Path,
+    github_repository: str,
+    github_token: str,
+    output_directories: tuple[Path, ...],
+) -> int:
+    """Commit the selected managed folders to the private GitHub archive."""
+    temporary_directory = tempfile.TemporaryDirectory(prefix="writings-github-")
+    repository_path = Path(temporary_directory.name) / "archive"
+    environment = _github_environment(github_token.strip())
+    try:
+        _clone_github_repository(github_repository, repository_path, environment)
+        github_copies = _copy_archive_directories(
+            source_root, repository_path, output_directories
+        )
+        if not github_copies:
+            return 0
+
+        managed_paths = [
+            directory.as_posix()
+            for directory in output_directories
+            if (source_root / directory).is_dir()
+        ]
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repository_path),
+                "add",
+                "--all",
+                "--",
+                *managed_paths,
+            ],
+            check=True,
+            env=environment,
+        )
+        staged_changes = subprocess.run(
+            ["git", "-C", str(repository_path), "diff", "--cached", "--quiet"],
+            check=False,
+            env=environment,
+        )
+        if staged_changes.returncode == 1:
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(repository_path),
+                    "config",
+                    "user.name",
+                    "Writings Processor",
+                ],
+                check=True,
+                env=environment,
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(repository_path),
+                    "config",
+                    "user.email",
+                    "writings-processor@users.noreply.github.com",
+                ],
+                check=True,
+                env=environment,
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(repository_path),
+                    "commit",
+                    "-m",
+                    "Update writings archive",
+                ],
+                check=True,
+                env=environment,
+            )
+            subprocess.run(
+                ["git", "-C", str(repository_path), "push"],
+                check=True,
+                env=environment,
+            )
+            print(f"Published updates to GitHub ({github_repository}).")
+        elif staged_changes.returncode != 0:
+            raise subprocess.CalledProcessError(
+                staged_changes.returncode,
+                ["git", "diff", "--cached", "--quiet"],
+            )
+        else:
+            print(f"No changes to publish to GitHub ({github_repository}).")
+        return github_copies
+    finally:
+        temporary_directory.cleanup()
+
+
 def _rclone_environment(
     config_content: str,
 ) -> tuple[tempfile.TemporaryDirectory, dict[str, str]]:
@@ -179,6 +276,42 @@ def _rclone_environment(
     return temporary_directory, environment
 
 
+def _copy_with_rclone(command: list[str], environment: dict[str, str]) -> None:
+    """Run an rclone copy and explain the Drive service-account quota failure."""
+    try:
+        result = subprocess.run(
+            command,
+            check=True,
+            capture_output=True,
+            text=True,
+            env=environment,
+        )
+    except subprocess.CalledProcessError as error:
+        details = "\n".join(
+            value for value in (error.stdout, error.stderr) if isinstance(value, str)
+        )
+        if "storagequotaexceeded" in details.lower():
+            raise RuntimeError(
+                "Google Drive rejected this upload because the rclone remote is "
+                "using a service account without storage quota. For a My Drive "
+                "destination, configure rclone with Google OAuth for your own "
+                "account (not service_account_file), then update the output "
+                "secrets with `py scripts/configure_secrets.py "
+                "--update-google-drive-output`. Service-account uploads require "
+                "a Shared Drive or Workspace domain-wide delegation; sharing a "
+                "My Drive folder as Editor does not provide upload quota."
+            ) from error
+        if isinstance(error.stdout, str) and error.stdout:
+            print(error.stdout, end="")
+        if isinstance(error.stderr, str) and error.stderr:
+            print(error.stderr, end="", file=sys.stderr)
+        raise
+    if isinstance(result.stdout, str) and result.stdout:
+        print(result.stdout, end="")
+    if isinstance(result.stderr, str) and result.stderr:
+        print(result.stderr, end="", file=sys.stderr)
+
+
 def restore_outputs(
     source_root: Path,
     google_drive_remote: str,
@@ -188,42 +321,63 @@ def restore_outputs(
     github_repository: str = "",
     github_token: str = "",
 ) -> int:
-    """Restore state from the first rclone destination, or GitHub when used alone."""
+    """Restore from GitHub first, using a cloud destination to fill missing folders."""
     destinations = _configured_destinations(google_drive_remote, onedrive_remote)
     github_repository = _validate_outputs(
         destinations, config_content, github_repository, github_token
     )
     output_directories = _output_directories(google_drive_output_dir)
-    if not destinations and github_repository:
+    copied = 0
+    github_directories: set[Path] = set()
+    if github_repository:
         temporary_directory = tempfile.TemporaryDirectory(prefix="writings-github-")
         repository_path = Path(temporary_directory.name) / "archive"
         environment = _github_environment(github_token.strip())
         try:
             _clone_github_repository(github_repository, repository_path, environment)
+            github_directories = {
+                directory
+                for directory in output_directories
+                if (repository_path / directory).is_dir()
+            }
             copied = _copy_archive_directories(
                 repository_path, source_root, output_directories
             )
             print(f"Restored {copied} output folder(s) from GitHub ({github_repository}).")
-            return copied
         finally:
             temporary_directory.cleanup()
 
+    if not destinations:
+        return copied
+
     provider, remote = destinations[0]
-    copied = 0
     temporary_directory, environment = _rclone_environment(config_content)
     try:
         for output_directory in output_directories:
+            if output_directory in github_directories:
+                continue
             remote_path = f"{remote.rstrip('/')}/{output_directory.as_posix()}"
             local_path = source_root / output_directory
             local_path.mkdir(parents=True, exist_ok=True)
-            subprocess.run(
-                ["rclone", "mkdir", remote_path], check=True, env=environment
-            )
-            subprocess.run(
-                ["rclone", "copy", remote_path, str(local_path)],
-                check=True,
-                env=environment,
-            )
+            try:
+                subprocess.run(
+                    ["rclone", "mkdir", remote_path], check=True, env=environment
+                )
+                subprocess.run(
+                    ["rclone", "copy", remote_path, str(local_path)],
+                    check=True,
+                    env=environment,
+                )
+            except subprocess.CalledProcessError as error:
+                if not github_repository:
+                    raise
+                print(
+                    f"Warning: Could not restore {output_directory}/ from "
+                    f"{provider} ({remote}); continuing with GitHub or current "
+                    f"workspace data: {error}",
+                    file=sys.stderr,
+                )
+                continue
             print(f"Restored {output_directory}/ from {provider} ({remote}).")
             copied += 1
     finally:
@@ -240,9 +394,17 @@ def publish_outputs(
     github_repository: str = "",
     github_token: str = "",
     only: tuple[Path, ...] | None = None,
+    github_only: bool = False,
 ) -> int:
-    """Copy outputs to configured rclone remotes and/or a private GitHub repository."""
+    """Publish outputs, prioritizing GitHub and optionally skipping cloud destinations."""
     destinations = _configured_destinations(google_drive_remote, onedrive_remote)
+    if github_only and not github_repository.strip():
+        raise RuntimeError(
+            "GitHub-only publishing requires OUTPUT_GITHUB_REPOSITORY and "
+            "OUTPUT_GITHUB_TOKEN."
+        )
+    if github_only:
+        destinations = []
     github_repository = _validate_outputs(
         destinations, config_content, github_repository, github_token
     )
@@ -251,6 +413,14 @@ def publish_outputs(
     )
 
     copied = 0
+    if github_repository:
+        copied += _publish_github_outputs(
+            source_root,
+            github_repository,
+            github_token,
+            output_directories,
+        )
+
     if destinations:
         temporary_directory, environment = _rclone_environment(config_content)
         try:
@@ -260,7 +430,7 @@ def publish_outputs(
                     if not source_path.is_dir():
                         continue
                     destination = f"{remote.rstrip('/')}/{output_directory.as_posix()}"
-                    subprocess.run(
+                    _copy_with_rclone(
                         [
                             "rclone",
                             "copy",
@@ -268,98 +438,10 @@ def publish_outputs(
                             destination,
                             "--create-empty-src-dirs",
                         ],
-                        check=True,
-                        env=environment,
+                        environment,
                     )
                     print(f"Published {output_directory}/ to {provider} ({remote}).")
                     copied += 1
-        finally:
-            temporary_directory.cleanup()
-
-    if github_repository:
-        temporary_directory = tempfile.TemporaryDirectory(prefix="writings-github-")
-        repository_path = Path(temporary_directory.name) / "archive"
-        environment = _github_environment(github_token.strip())
-        try:
-            _clone_github_repository(github_repository, repository_path, environment)
-            github_copies = _copy_archive_directories(
-                source_root, repository_path, output_directories
-            )
-            if github_copies:
-                managed_paths = [
-                    directory.as_posix()
-                    for directory in output_directories
-                    if (source_root / directory).is_dir()
-                ]
-                subprocess.run(
-                    [
-                        "git",
-                        "-C",
-                        str(repository_path),
-                        "add",
-                        "--all",
-                        "--",
-                        *managed_paths,
-                    ],
-                    check=True,
-                    env=environment,
-                )
-                staged_changes = subprocess.run(
-                    ["git", "-C", str(repository_path), "diff", "--cached", "--quiet"],
-                    check=False,
-                    env=environment,
-                )
-                if staged_changes.returncode == 1:
-                    subprocess.run(
-                        [
-                            "git",
-                            "-C",
-                            str(repository_path),
-                            "config",
-                            "user.name",
-                            "Writings Processor",
-                        ],
-                        check=True,
-                        env=environment,
-                    )
-                    subprocess.run(
-                        [
-                            "git",
-                            "-C",
-                            str(repository_path),
-                            "config",
-                            "user.email",
-                            "writings-processor@users.noreply.github.com",
-                        ],
-                        check=True,
-                        env=environment,
-                    )
-                    subprocess.run(
-                        [
-                            "git",
-                            "-C",
-                            str(repository_path),
-                            "commit",
-                            "-m",
-                            "Update writings archive",
-                        ],
-                        check=True,
-                        env=environment,
-                    )
-                    subprocess.run(
-                        ["git", "-C", str(repository_path), "push"],
-                        check=True,
-                        env=environment,
-                    )
-                    print(f"Published updates to GitHub ({github_repository}).")
-                elif staged_changes.returncode != 0:
-                    raise subprocess.CalledProcessError(
-                        staged_changes.returncode,
-                        ["git", "diff", "--cached", "--quiet"],
-                    )
-                else:
-                    print(f"No changes to publish to GitHub ({github_repository}).")
-                copied += github_copies
         finally:
             temporary_directory.cleanup()
     return copied
@@ -370,6 +452,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--restore", action="store_true")
     parser.add_argument("--only", action="append", type=Path)
+    parser.add_argument("--github-only", action="store_true")
     args = parser.parse_args()
     try:
         arguments = (
@@ -385,7 +468,9 @@ def main() -> None:
             count = restore_outputs(*arguments)
         else:
             selected = tuple(args.only) if args.only is not None else None
-            count = publish_outputs(*arguments, only=selected)
+            count = publish_outputs(
+                *arguments, only=selected, github_only=args.github_only
+            )
     except RuntimeError as exc:
         raise SystemExit(str(exc)) from exc
     action = "Restored" if args.restore else "Published"

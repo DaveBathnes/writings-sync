@@ -352,6 +352,45 @@ class TranscriptionFormattingTests(unittest.TestCase):
             )
             self.assertNotIn("_pending_sources", completed_state)
 
+    def test_non_transient_failure_persists_completed_page_progress(self):
+        """Keep successfully transcribed pages recoverable after a hard API error."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            google_drive = root / "GoogleDrive"
+            google_drive.mkdir()
+            (google_drive / "Today.pdf").write_bytes(b"two-page PDF")
+            page_images = [root / "page-001.jpg", root / "page-002.jpg"]
+            transcriber = Mock()
+            transcriber.transcribe_page.side_effect = [
+                "page one",
+                ValueError("Invalid Gemini request"),
+            ]
+
+            with (
+                patch("scripts.transcribe_pdfs._render_pdf_pages", return_value=page_images),
+                patch("scripts.transcribe_pdfs.GeminiTranscriber", return_value=transcriber),
+                patch("scripts.transcribe_pdfs._load_google_drive_metadata", return_value={}),
+                self.assertRaisesRegex(ValueError, "Invalid Gemini request"),
+            ):
+                transcribe_pdf_sources(
+                    google_drive,
+                    root / "reMarkable",
+                    None,
+                    root / "Markdown",
+                    "test-key",
+                    "test-model",
+                    include_remarkable=False,
+                )
+
+            state = json.loads(
+                (root / "Markdown" / ".transcription-state.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+
+        self.assertEqual(state["Google Drive/Today.pdf"]["pages"], {"1": "page one"})
+        self.assertFalse(state["Google Drive/Today.pdf"]["complete"])
+
     def test_inserts_page_separators_and_keeps_empty_pages(self):
         """Include a separator for each page and identify pages without readable text."""
         markdown = format_page_transcriptions(
@@ -449,6 +488,7 @@ class TranscriptionFormattingTests(unittest.TestCase):
                 patch("scripts.transcribe_pdfs.GeminiTranscriber") as transcriber,
                 patch("scripts.transcribe_pdfs._build_markdown", return_value="transcribed note"),
             ):
+                transcriber.return_value.transcribe_page.return_value = "Page text."
                 processed = transcribe_pdf_sources(
                     google_drive,
                     remarkable,

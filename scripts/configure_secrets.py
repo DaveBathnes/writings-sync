@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 import uuid
@@ -37,6 +38,7 @@ MANAGED_SECRETS = frozenset(
         "OUTPUT_GITHUB_TOKEN",
     }
 )
+GOOGLE_DRIVE_OUTPUT_REMOTE = "writings-sync-output"
 
 
 class SetupError(RuntimeError):
@@ -422,13 +424,9 @@ def _rclone_configuration(config_path: Path | None = None) -> tuple[set[str], st
             "  OAuth (usually simplest): use browser sign-in and leave "
             "service_account_file blank. Choose the full-access drive scope so the workflow "
             "can write files.\n"
-            "  Service account: first create/select a Google Cloud project, enable the "
-            "Google Drive API, create a service account, and download its JSON key. You can "
-            "reuse the key from the Google Drive source setup. Share the output folder with "
-            "the service-account email as Editor; Viewer access to the source folder is not "
-            "enough. Keep the key file available and enter its full path when rclone asks "
-            "for service_account_file. This wizard embeds the key in the Actions config, "
-            "so the workflow will not need your local file path.\n\n"
+            "  Service account: use only for a Google Workspace Shared Drive or with "
+            "domain-wide delegation. Service accounts have no storage quota for ordinary "
+            "My Drive uploads; sharing a My Drive folder as Editor does not fix that.\n\n"
             "OneDrive: choose OneDrive as the storage type and follow its sign-in prompts.\n\n"
             "When creating a remote, choose New remote, give it a name (for example, "
             "gdrive), select the storage type, and follow the prompts. You can stop here "
@@ -544,6 +542,79 @@ def _ask_rclone_destination(label: str, remotes: set[str]) -> str:
         )
 
 
+def _google_drive_oauth_configuration() -> str:
+    """Create a temporary Google Drive remote using browser-based OAuth sign-in."""
+    if not shutil.which("rclone"):
+        raise SetupError(
+            "rclone is not installed. Install it once from https://rclone.org/install/ "
+            "and rerun this command; you will not need to configure rclone yourself."
+        )
+
+    print(
+        "A Google sign-in page will open in your browser (or rclone will show a link "
+        "to open). Sign in with the account that can edit your output folder. Google "
+        "will ask you to let rclone access Drive so the workflow can upload your files; "
+        "review that request before approving. Enter your password only on Google's "
+        "page; this wizard never asks for or sees it."
+    )
+    with tempfile.TemporaryDirectory(prefix="writings-sync-rclone-") as temporary:
+        config_path = Path(temporary) / "rclone.conf"
+        try:
+            subprocess.run(
+                [
+                    "rclone",
+                    "--config",
+                    str(config_path),
+                    "config",
+                    "create",
+                    GOOGLE_DRIVE_OUTPUT_REMOTE,
+                    "drive",
+                    "scope",
+                    "drive",
+                    "config_is_local",
+                    "true",
+                ],
+                check=True,
+            )
+        except FileNotFoundError as error:
+            raise SetupError(
+                "rclone could not be started. Install it from https://rclone.org/install/ "
+                "and rerun this command."
+            ) from error
+        except subprocess.CalledProcessError as error:
+            raise SetupError(
+                "Google sign-in did not finish. Rerun this command and complete the "
+                "sign-in and approval in your browser."
+            ) from error
+
+        try:
+            config_content = config_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as error:
+            raise SetupError(
+                "Google sign-in finished, but rclone did not save its sign-in details. "
+                "Please rerun this command."
+            ) from error
+        if not config_content.strip():
+            raise SetupError(
+                "Google sign-in finished, but rclone saved an empty configuration. "
+                "Please rerun this command."
+            )
+        return config_content
+
+
+def _ask_google_drive_output_destination() -> str:
+    """Ask for an easy-to-understand folder path within the signed-in Drive."""
+    folder = input(
+        "Which Google Drive folder should receive the outputs? Enter its name or path "
+        "(for example, Writings); leave blank to use My Drive's top level: "
+    ).strip().strip("/")
+    if "\\" in folder or any(part in {".", ".."} for part in folder.split("/")):
+        raise SetupError(
+            "Enter a Google Drive folder name or path, such as Writings or Notes/Archive."
+        )
+    return f"{GOOGLE_DRIVE_OUTPUT_REMOTE}:{folder}"
+
+
 def _configure_outputs(
     secrets: dict[str, str], no_browser: bool, rclone_config: Path | None = None
 ) -> None:
@@ -553,16 +624,25 @@ def _configure_outputs(
         {"g": "Google Drive", "o": "OneDrive", "h": "private GitHub repository"},
     )
     if "Google Drive" in selected or "OneDrive" in selected:
-        remotes, config_content = _rclone_configuration(rclone_config)
-        selected_remotes: set[str] = set()
-        if "Google Drive" in selected:
-            google_drive_remote = _ask_rclone_destination("Google Drive output", remotes)
-            secrets["OUTPUT_GOOGLE_DRIVE_REMOTE"] = google_drive_remote
-            selected_remotes.add(google_drive_remote.partition(":")[0])
-        if "OneDrive" in selected:
-            onedrive_remote = _ask_rclone_destination("OneDrive output", remotes)
-            secrets["OUTPUT_ONEDRIVE_REMOTE"] = onedrive_remote
-            selected_remotes.add(onedrive_remote.partition(":")[0])
+        if selected == {"Google Drive"} and rclone_config is None:
+            config_content = _google_drive_oauth_configuration()
+            secrets["OUTPUT_GOOGLE_DRIVE_REMOTE"] = (
+                _ask_google_drive_output_destination()
+            )
+            selected_remotes = {GOOGLE_DRIVE_OUTPUT_REMOTE}
+        else:
+            remotes, config_content = _rclone_configuration(rclone_config)
+            selected_remotes = set()
+            if "Google Drive" in selected:
+                google_drive_remote = _ask_rclone_destination(
+                    "Google Drive output", remotes
+                )
+                secrets["OUTPUT_GOOGLE_DRIVE_REMOTE"] = google_drive_remote
+                selected_remotes.add(google_drive_remote.partition(":")[0])
+            if "OneDrive" in selected:
+                onedrive_remote = _ask_rclone_destination("OneDrive output", remotes)
+                secrets["OUTPUT_ONEDRIVE_REMOTE"] = onedrive_remote
+                selected_remotes.add(onedrive_remote.partition(":")[0])
         secrets["RCLONE_CONFIG_CONTENT"] = _rclone_config_for_remotes(
             config_content, selected_remotes
         )
@@ -584,6 +664,34 @@ def _configure_outputs(
         print("Limit the token to that one repository and grant Contents: read and write.")
         secrets["OUTPUT_GITHUB_REPOSITORY"] = output_repository
         secrets["OUTPUT_GITHUB_TOKEN"] = _required_hidden_value("Fine-grained GitHub token")
+
+
+def update_google_drive_output_secrets(
+    rclone_config: Path | None = None,
+) -> bool:
+    """Update only the Google Drive output remote and its rclone configuration."""
+    _ensure_github_cli()
+    repository = _processor_repository()
+    existing = _existing_github_secrets(repository)
+    print(
+        "Only OUTPUT_GOOGLE_DRIVE_REMOTE and RCLONE_CONFIG_CONTENT will be changed; "
+        "source credentials and all other Actions secrets will be left untouched."
+    )
+    if rclone_config is None:
+        config_content = _google_drive_oauth_configuration()
+        destination = _ask_google_drive_output_destination()
+        remote_name = GOOGLE_DRIVE_OUTPUT_REMOTE
+    else:
+        remotes, config_content = _rclone_configuration(rclone_config)
+        destination = _ask_rclone_destination("Google Drive output", remotes)
+        remote_name = destination.partition(":")[0]
+    secrets = {
+        "OUTPUT_GOOGLE_DRIVE_REMOTE": destination,
+        "RCLONE_CONFIG_CONTENT": _rclone_config_for_remotes(
+            config_content, {remote_name}
+        ),
+    }
+    return apply_secrets(repository, secrets, existing)
 
 
 def _existing_github_secrets(repository: str) -> set[str]:
@@ -680,17 +788,28 @@ def main(argv: list[str] | None = None) -> int:
         "--rclone-config",
         type=Path,
         metavar="PATH",
-        help="Use an existing rclone config file instead of opening rclone config.",
+        help=(
+            "Use an existing rclone config file instead of creating cloud output "
+            "connections."
+        ),
     )
-    parser.add_argument(
+    update_modes = parser.add_mutually_exclusive_group()
+    update_modes.add_argument(
         "--update-google-drive-folder",
         action="store_true",
         help="Update only GOOGLE_DRIVE_FOLDER_ID from a Google Drive folder URL.",
+    )
+    update_modes.add_argument(
+        "--update-google-drive-output",
+        action="store_true",
+        help="Update Google Drive output using browser sign-in and folder selection.",
     )
     arguments = parser.parse_args(argv)
     try:
         if arguments.update_google_drive_folder:
             update_google_drive_folder_secret()
+        elif arguments.update_google_drive_output:
+            update_google_drive_output_secrets(arguments.rclone_config)
         else:
             run_setup(
                 no_browser=arguments.no_browser,

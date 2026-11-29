@@ -105,6 +105,11 @@ jobs:
           REMARKABLE_TOKEN_JSON: ${{ secrets.REMARKABLE_TOKEN_JSON }}
           REMARKABLE_DEFAULT_DEVICE: ${{ vars.REMARKABLE_DEFAULT_DEVICE }}
           REMARKABLE_DEVICE_MAP: ${{ vars.REMARKABLE_DEVICE_MAP }}
+          RCLONE_CONFIG_CONTENT: ${{ secrets.RCLONE_CONFIG_CONTENT }}
+          OUTPUT_GOOGLE_DRIVE_REMOTE: ${{ secrets.OUTPUT_GOOGLE_DRIVE_REMOTE }}
+          OUTPUT_ONEDRIVE_REMOTE: ${{ secrets.OUTPUT_ONEDRIVE_REMOTE }}
+          OUTPUT_GITHUB_REPOSITORY: ${{ secrets.OUTPUT_GITHUB_REPOSITORY }}
+          OUTPUT_GITHUB_TOKEN: ${{ secrets.OUTPUT_GITHUB_TOKEN }}
         run: python scripts/run_pipeline.py render
 
       - name: Transcribe changed documents with Gemini
@@ -113,6 +118,8 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
           GEMINI_MIN_REQUEST_INTERVAL_SECONDS: ${{ vars.GEMINI_MIN_REQUEST_INTERVAL_SECONDS }}
+          OUTPUT_GITHUB_REPOSITORY: ${{ secrets.OUTPUT_GITHUB_REPOSITORY }}
+          OUTPUT_GITHUB_TOKEN: ${{ secrets.OUTPUT_GITHUB_TOKEN }}
         run: python scripts/run_pipeline.py transcribe
 
       - name: Publish updated outputs

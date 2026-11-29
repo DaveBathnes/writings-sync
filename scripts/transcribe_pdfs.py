@@ -596,6 +596,13 @@ def transcribe_pdf_sources(
                         )
                         return processed
                     cached_pages[page_key] = text
+                    state[cache_key] = {
+                        "input_hash": input_hash,
+                        "model": model,
+                        "complete": False,
+                        "pages": dict(cached_pages),
+                    }
+                    _write_json(state_path, state)
                 page_transcriptions.append((page_number, text))
 
             note_path.parent.mkdir(parents=True, exist_ok=True)

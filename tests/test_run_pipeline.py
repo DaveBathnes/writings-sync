@@ -19,6 +19,7 @@ from scripts.run_pipeline import (
     process_and_publish,
     render_changed_sources,
     sync_sources,
+    transcribe_changed_sources,
     validate_configuration,
 )
 
@@ -373,7 +374,15 @@ class PipelineConfigurationTests(unittest.TestCase):
         )
         self.assertEqual(
             publications[-1],
-            ("publish_outputs.py", "--only", "Markdown"),
+            (
+                "publish_outputs.py",
+                "--only",
+                "Raw",
+                "--only",
+                "reMarkable",
+                "--only",
+                "Markdown",
+            ),
         )
 
     def test_google_drive_change_skips_remarkable_and_limits_publication(self):
@@ -407,7 +416,13 @@ class PipelineConfigurationTests(unittest.TestCase):
         self.assertNotIn("--skip-google-drive", transcription)
         self.assertEqual(
             publication,
-            ("publish_outputs.py", "--only", "Markdown"),
+            (
+                "publish_outputs.py",
+                "--only",
+                "Boox",
+                "--only",
+                "Markdown",
+            ),
         )
 
     def test_manual_run_can_publish_all_outputs_without_source_changes(self):
@@ -441,6 +456,7 @@ class PipelineConfigurationTests(unittest.TestCase):
                     {
                         "REMARKABLE_ENABLED": "false",
                         "GOOGLE_DRIVE_ENABLED": "true",
+                        "OUTPUT_GITHUB_REPOSITORY": "private-owner/private-writings",
                     },
                     clear=True,
                 ),
@@ -472,6 +488,7 @@ class PipelineConfigurationTests(unittest.TestCase):
                     "GoogleDrive",
                     "--only",
                     "Markdown",
+                    "--github-only",
                 ),
             )
             state = json.loads(
@@ -488,6 +505,74 @@ class PipelineConfigurationTests(unittest.TestCase):
                 "GOOGLE_DRIVE_SOURCE_CHANGED": True,
             }
         )
+
+    def test_render_publishes_checkpoint_to_configured_github_output(self):
+        """Save reMarkable PDFs and the render marker before the Gemini stage."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with (
+                patch.dict(
+                    "os.environ",
+                    {
+                        "RUNNER_TEMP": temporary,
+                        "REMARKABLE_ENABLED": "true",
+                        "REMARKABLE_SOURCE_CHANGED": "true",
+                        "REMARKABLE_RENDER_REQUIRED": "true",
+                        "OUTPUT_GITHUB_REPOSITORY": "private-owner/private-writings",
+                    },
+                    clear=True,
+                ),
+                patch("scripts.run_pipeline.REPOSITORY_ROOT", root),
+                patch("scripts.run_pipeline._reset_directory"),
+                patch("scripts.run_pipeline._render_remarks"),
+                patch("scripts.run_pipeline._run_script") as run_script,
+            ):
+                render_changed_sources()
+                self.assertEqual(
+                    run_script.call_args_list[-1].args,
+                    (
+                        "publish_outputs.py",
+                        "--only",
+                        "reMarkable",
+                        "--only",
+                        "Markdown",
+                        "--github-only",
+                    ),
+                )
+                state = json.loads(
+                    (root / "Markdown" / ".transcription-state.json").read_text(
+                        encoding="utf-8"
+                    )
+                )
+                self.assertIn("reMarkable", state["_rendered_sources"])
+
+    def test_transcription_failure_checkpoints_markdown_to_github(self):
+        """Publish saved Gemini page progress before propagating a failed stage."""
+        def run_script(script, *_arguments, **_kwargs):
+            if script == "transcribe_pdfs.py":
+                raise subprocess.CalledProcessError(1, [script])
+            return ""
+
+        with (
+            patch.dict(
+                "os.environ",
+                {
+                    "RUNNER_TEMP": tempfile.gettempdir(),
+                    "REMARKABLE_ENABLED": "true",
+                    "REMARKABLE_SOURCE_CHANGED": "true",
+                    "GOOGLE_DRIVE_ENABLED": "false",
+                    "GOOGLE_DRIVE_SOURCE_CHANGED": "false",
+                    "OUTPUT_GITHUB_REPOSITORY": "private-owner/private-writings",
+                },
+                clear=True,
+            ),
+            patch("scripts.run_pipeline._run_script", side_effect=run_script),
+            patch("scripts.run_pipeline._publish_checkpoint") as publish_checkpoint,
+            self.assertRaises(subprocess.CalledProcessError),
+        ):
+            transcribe_changed_sources()
+
+        publish_checkpoint.assert_called_once_with("--only", "Markdown")
 
     def test_sync_retries_a_persisted_pending_source_even_when_unchanged(self):
         """Do not lose work after source snapshots were published but Gemini failed."""

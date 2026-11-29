@@ -138,6 +138,26 @@ class OutputPublishingTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "RCLONE_CONFIG_CONTENT"):
             publish_outputs(Path("."), "gdrive:Writings", "", "")
 
+    def test_explains_google_service_account_storage_quota_failure(self):
+        """Explain how to fix Drive uploads rejected for lacking service-account quota."""
+        with tempfile.TemporaryDirectory() as temporary:
+            source_root = Path(temporary)
+            (source_root / "Raw").mkdir()
+            error = subprocess.CalledProcessError(
+                1,
+                ["rclone", "copy"],
+                stderr=(
+                    "googleapi: Error 403: Service Accounts do not have storage quota, "
+                    "storageQuotaExceeded"
+                ),
+            )
+            with (
+                patch("scripts.publish_outputs.shutil.which", return_value="rclone"),
+                patch("scripts.publish_outputs.subprocess.run", side_effect=error),
+                self.assertRaisesRegex(RuntimeError, "Google OAuth.*Shared Drive"),
+            ):
+                publish_outputs(source_root, "gdrive:Writings", "", "config")
+
     def test_publishes_changes_to_private_github_repository(self):
         """Commit managed output folders while retaining unrelated repository files."""
         with tempfile.TemporaryDirectory() as temporary:
@@ -208,6 +228,188 @@ class OutputPublishingTests(unittest.TestCase):
         self.assertTrue(
             all(call.kwargs["env"]["GIT_CONFIG_VALUE_0"] == expected_header for call in run.call_args_list)
         )
+
+    def test_github_only_checkpoint_skips_configured_cloud_destinations(self):
+        """Make the GitHub archive usable before any secondary cloud upload."""
+        with tempfile.TemporaryDirectory() as temporary:
+            source_root = Path(temporary)
+            (source_root / "Raw").mkdir()
+            (source_root / "Raw" / "latest.rmdoc").write_text(
+                "source", encoding="utf-8"
+            )
+            published_snapshot = {}
+            repository_paths = []
+
+            def run_git(command, **kwargs):
+                if command[0] == "rclone":
+                    self.fail("GitHub checkpoints must not attempt cloud uploads")
+                if command[1:3] == ["clone", "--depth=1"]:
+                    repository_path = Path(command[-1])
+                    repository_path.mkdir()
+                    repository_paths.append(repository_path)
+                if "push" in command:
+                    published_snapshot["source"] = (
+                        repository_paths[0] / "Raw" / "latest.rmdoc"
+                    ).read_text(encoding="utf-8")
+                if "diff" in command:
+                    return subprocess.CompletedProcess(command, 1)
+                return subprocess.CompletedProcess(command, 0)
+
+            with (
+                patch("scripts.publish_outputs.shutil.which", return_value="git"),
+                patch("scripts.publish_outputs.subprocess.run", side_effect=run_git) as run,
+            ):
+                count = publish_outputs(
+                    source_root,
+                    "gdrive:Writings",
+                    "",
+                    "rclone config is intentionally unused",
+                    github_repository="private-owner/private-writings",
+                    github_token="secret-token",
+                    only=(Path("Raw"),),
+                    github_only=True,
+                )
+
+        self.assertEqual(count, 1)
+        self.assertEqual(published_snapshot["source"], "source")
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertTrue(any("push" in command for command in commands))
+        self.assertFalse(any(command[0] == "rclone" for command in commands))
+
+    def test_github_publish_finishes_before_a_cloud_upload_failure(self):
+        """Preserve a source checkpoint on GitHub if a secondary upload is rejected."""
+        with tempfile.TemporaryDirectory() as temporary:
+            source_root = Path(temporary)
+            (source_root / "Raw").mkdir()
+            (source_root / "Raw" / "latest.rmdoc").write_text(
+                "source", encoding="utf-8"
+            )
+            repository_paths = []
+            events = []
+
+            def run(command, **kwargs):
+                if command[0] == "rclone":
+                    events.append("cloud")
+                    raise subprocess.CalledProcessError(
+                        1,
+                        command,
+                        stderr=(
+                            "Google Drive storageQuotaExceeded: no service-account quota"
+                        ),
+                    )
+                if command[1:3] == ["clone", "--depth=1"]:
+                    repository_path = Path(command[-1])
+                    repository_path.mkdir()
+                    repository_paths.append(repository_path)
+                if "push" in command:
+                    events.append("github")
+                    self.assertEqual(
+                        (repository_paths[0] / "Raw" / "latest.rmdoc").read_text(
+                            encoding="utf-8"
+                        ),
+                        "source",
+                    )
+                if "diff" in command:
+                    return subprocess.CompletedProcess(command, 1)
+                return subprocess.CompletedProcess(command, 0)
+
+            with (
+                patch("scripts.publish_outputs.shutil.which", return_value="git"),
+                patch("scripts.publish_outputs.subprocess.run", side_effect=run),
+                self.assertRaisesRegex(RuntimeError, "Google OAuth.*Shared Drive"),
+            ):
+                publish_outputs(
+                    source_root,
+                    "gdrive:Writings",
+                    "",
+                    "[gdrive]\ntype = drive\n",
+                    github_repository="private-owner/private-writings",
+                    github_token="secret-token",
+                    only=(Path("Raw"),),
+                )
+
+        self.assertEqual(events, ["github", "cloud"])
+
+    def test_restore_prefers_github_and_uses_cloud_only_for_missing_folders(self):
+        """Keep GitHub checkpoint data authoritative while bootstrapping missing folders."""
+        with tempfile.TemporaryDirectory() as temporary:
+            source_root = Path(temporary)
+            cloud_copies = []
+
+            def run(command, **kwargs):
+                if command[0] == "git" and command[1:3] == ["clone", "--depth=1"]:
+                    repository_path = Path(command[-1])
+                    repository_path.mkdir()
+                    (repository_path / "Raw").mkdir()
+                    (repository_path / "Raw" / "github-source.rmdoc").write_text(
+                        "primary", encoding="utf-8"
+                    )
+                if command[0] == "rclone" and command[1] == "copy":
+                    cloud_copies.append(command[2])
+                return subprocess.CompletedProcess(command, 0)
+
+            with (
+                patch("scripts.publish_outputs.shutil.which", return_value="git"),
+                patch("scripts.publish_outputs.subprocess.run", side_effect=run),
+            ):
+                restore_outputs(
+                    source_root,
+                    "gdrive:Writings",
+                    "",
+                    "[gdrive]\ntype = drive\n",
+                    github_repository="private-owner/private-writings",
+                    github_token="secret-token",
+                )
+
+            self.assertEqual(
+                (source_root / "Raw" / "github-source.rmdoc").read_text(
+                    encoding="utf-8"
+                ),
+                "primary",
+            )
+            self.assertNotIn("gdrive:Writings/Raw", cloud_copies)
+            self.assertIn("gdrive:Writings/Markdown", cloud_copies)
+
+    def test_cloud_restore_failure_does_not_block_github_backed_run(self):
+        """Treat cloud restore as optional when GitHub is the primary archive."""
+        with tempfile.TemporaryDirectory() as temporary:
+            source_root = Path(temporary)
+            cloud_copies = []
+
+            def run(command, **kwargs):
+                if command[0] == "git" and command[1:3] == ["clone", "--depth=1"]:
+                    repository_path = Path(command[-1])
+                    repository_path.mkdir()
+                    (repository_path / "Raw").mkdir()
+                    (repository_path / "Raw" / "github-source.rmdoc").write_text(
+                        "primary", encoding="utf-8"
+                    )
+                if command[0] == "rclone" and command[1] == "copy":
+                    cloud_copies.append(command[2])
+                    raise subprocess.CalledProcessError(1, command)
+                return subprocess.CompletedProcess(command, 0)
+
+            with (
+                patch("scripts.publish_outputs.shutil.which", return_value="git"),
+                patch("scripts.publish_outputs.subprocess.run", side_effect=run),
+            ):
+                count = restore_outputs(
+                    source_root,
+                    "gdrive:Writings",
+                    "",
+                    "[gdrive]\ntype = drive\n",
+                    github_repository="private-owner/private-writings",
+                    github_token="secret-token",
+                )
+
+            self.assertEqual(count, 1)
+            self.assertEqual(
+                (source_root / "Raw" / "github-source.rmdoc").read_text(
+                    encoding="utf-8"
+                ),
+                "primary",
+            )
+            self.assertEqual(len(cloud_copies), 3)
 
     def test_does_not_commit_unchanged_github_archive(self):
         """Avoid commits and pushes when the managed files are already current."""

@@ -94,6 +94,42 @@ class WorkflowConfigurationTests(unittest.TestCase):
         self.assertIn("steps.rmapi-cache.outputs.cache-hit != 'true'", workflow)
         self.assertIn("FORCE_OUTPUT_PUBLISH", workflow)
 
+    def test_render_stage_has_credentials_to_publish_its_checkpoint(self):
+        """Keep the early render checkpoint connected to configured output targets."""
+        workflow = (
+            Path(__file__).parents[1]
+            / ".github"
+            / "workflows"
+            / "writings-sync.yml"
+        ).read_text(encoding="utf-8")
+        render_step = workflow.split(
+            "      - name: Render changed reMarkable documents", maxsplit=1
+        )[1].split("      - name:", maxsplit=1)[0]
+
+        for secret in (
+            "RCLONE_CONFIG_CONTENT",
+            "OUTPUT_GOOGLE_DRIVE_REMOTE",
+            "OUTPUT_ONEDRIVE_REMOTE",
+            "OUTPUT_GITHUB_REPOSITORY",
+            "OUTPUT_GITHUB_TOKEN",
+        ):
+            self.assertIn(f"{secret}: ${{{{ secrets.{secret} }}}}", render_step)
+
+    def test_transcription_stage_has_credentials_to_checkpoint_partial_gemini_output(self):
+        """Keep failure recovery connected to the primary GitHub archive."""
+        workflow = (
+            Path(__file__).parents[1]
+            / ".github"
+            / "workflows"
+            / "writings-sync.yml"
+        ).read_text(encoding="utf-8")
+        transcription_step = workflow.split(
+            "      - name: Transcribe changed documents with Gemini", maxsplit=1
+        )[1].split("      - name:", maxsplit=1)[0]
+
+        for secret in ("OUTPUT_GITHUB_REPOSITORY", "OUTPUT_GITHUB_TOKEN"):
+            self.assertIn(f"{secret}: ${{{{ secrets.{secret} }}}}", transcription_step)
+
 
 if __name__ == "__main__":
     unittest.main()

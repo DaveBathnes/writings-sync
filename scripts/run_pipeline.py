@@ -244,6 +244,13 @@ def _remarkable_render_is_current(state: dict) -> bool:
     return isinstance(rendered_sources, list) and "reMarkable" in rendered_sources
 
 
+def _publish_checkpoint(*arguments: str) -> None:
+    """Persist an intermediate checkpoint to GitHub when it is configured."""
+    if os.environ.get("OUTPUT_GITHUB_REPOSITORY", "").strip():
+        arguments = (*arguments, "--github-only")
+    _run_script("publish_outputs.py", *arguments)
+
+
 def _configure_remarks_fontconfig(source_directory: Path) -> None:
     """Point the Remarks container at the bundled RMC fonts and a real config."""
     flake_path = source_directory / "flake.nix"
@@ -485,7 +492,7 @@ def sync_sources() -> None:
             for value in ("--only", directory)
         ]
         print("Publishing downloaded source snapshots before rendering/transcription.")
-        _run_script("publish_outputs.py", *publish_arguments)
+        _publish_checkpoint(*publish_arguments)
 
     state = _load_transcription_state()
     pending_sources = _pending_sources(state)
@@ -688,7 +695,7 @@ def render_changed_sources() -> None:
     _render_remarks(remarks_input, remarks_output)
     _run_script("publish_remarkable_pdfs.py", str(remarks_output), "reMarkable")
     _mark_remarkable_rendered()
-    _run_script("publish_outputs.py", "--only", "reMarkable", "--only", "Markdown")
+    _publish_checkpoint("--only", "reMarkable", "--only", "Markdown")
 
 
 def transcribe_changed_sources() -> None:
@@ -725,11 +732,22 @@ def transcribe_changed_sources() -> None:
         transcription_arguments.append("--skip-remarkable")
     if not google_drive_enabled or not google_drive_changed:
         transcription_arguments.append("--skip-google-drive")
-    _run_script("transcribe_pdfs.py", *transcription_arguments)
+    try:
+        _run_script("transcribe_pdfs.py", *transcription_arguments)
+    except Exception as error:
+        if environment.get("OUTPUT_GITHUB_REPOSITORY", "").strip():
+            try:
+                _publish_checkpoint("--only", "Markdown")
+            except Exception as checkpoint_error:
+                error.add_note(
+                    "Also failed to checkpoint partial Gemini progress to GitHub: "
+                    f"{checkpoint_error}"
+                )
+        raise
 
 
 def publish_changed_outputs() -> None:
-    """Publish completed Markdown after the source stages have been persisted."""
+    """Publish changed managed folders after processing succeeds."""
     environment = os.environ
     remarkable_changed = (
         environment.get("REMARKABLE_SOURCE_CHANGED", "false").casefold() == "true"
@@ -752,7 +770,21 @@ def publish_changed_outputs() -> None:
         _run_script("publish_outputs.py")
         return
 
-    _run_script("publish_outputs.py", "--only", "Markdown")
+    changed_directories = []
+    if remarkable_changed:
+        changed_directories.extend(("Raw", "reMarkable"))
+    if google_drive_changed:
+        changed_directories.append(
+            Path(environment.get("GOOGLE_DRIVE_OUTPUT_DIR") or "GoogleDrive")
+            .as_posix()
+        )
+    changed_directories.append("Markdown")
+    publish_arguments = [
+        value
+        for directory in changed_directories
+        for value in ("--only", directory)
+    ]
+    _run_script("publish_outputs.py", *publish_arguments)
 
 
 def process_and_publish() -> None:

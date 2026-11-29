@@ -12,18 +12,22 @@ from unittest.mock import patch
 from scripts.configure_secrets import (
     MANAGED_SECRETS,
     SetupError,
+    _ask_google_drive_output_destination,
     _ask_rclone_destination,
     _configure_gemini,
     _configure_google_drive,
+    _configure_outputs,
     _configure_remarkable,
     _ensure_github_cli,
     _existing_github_secrets,
+    _google_drive_oauth_configuration,
     _register_remarkable_device,
     _rclone_configuration,
     _rclone_config_for_remotes,
     apply_secrets,
     main,
     update_google_drive_folder_secret,
+    update_google_drive_output_secrets,
 )
 
 
@@ -294,13 +298,109 @@ class ConfigureSecretsTests(unittest.TestCase):
         self.assertIn("OAuth (usually simplest)", guidance)
         self.assertIn("leave service_account_file blank", guidance)
         self.assertIn("full-access drive scope", guidance)
-        self.assertIn("download its JSON key", guidance)
-        self.assertIn("enter its full path", guidance)
-        self.assertIn("reuse the key from the Google Drive source setup", guidance)
-        self.assertIn("as Editor", guidance)
+        self.assertIn("Google Workspace Shared Drive", guidance)
+        self.assertIn("no storage quota", guidance)
+        self.assertIn("sharing a My Drive folder as Editor does not fix that", guidance)
         self.assertIn("OneDrive", guidance)
         continue_setup.assert_called_once()
         run.assert_called_once_with(["rclone", "config"], check=True)
+
+    @patch("builtins.print")
+    @patch("scripts.configure_secrets.subprocess.run")
+    @patch("scripts.configure_secrets.shutil.which", return_value="rclone")
+    def test_google_drive_oauth_setup_creates_temporary_ready_to_use_remote(
+        self, _which, run, printed
+    ):
+        """Prepare OAuth settings without asking users to navigate rclone menus."""
+        config_content = (
+            "[writings-sync-output]\ntype = drive\nscope = drive\n"
+            'token = {"access_token":"access","refresh_token":"refresh"}\n'
+        )
+        config_paths = []
+
+        def create_remote(command, check):
+            self.assertTrue(check)
+            config_path = Path(command[command.index("--config") + 1])
+            config_paths.append(config_path)
+            config_path.write_text(config_content, encoding="utf-8")
+
+        run.side_effect = create_remote
+
+        result = _google_drive_oauth_configuration()
+
+        self.assertEqual(result, config_content)
+        self.assertEqual(
+            run.call_args.args[0][4:],
+            [
+                "create",
+                "writings-sync-output",
+                "drive",
+                "scope",
+                "drive",
+                "config_is_local",
+                "true",
+            ],
+        )
+        self.assertFalse(config_paths[0].exists())
+        guidance = " ".join(str(call.args[0]) for call in printed.call_args_list)
+        self.assertIn("Google sign-in page", guidance)
+        self.assertIn("password only on Google's page", guidance)
+        self.assertIn("never asks for or sees it", guidance)
+
+    @patch("builtins.input", return_value="Writings/Notes")
+    def test_google_drive_output_destination_uses_a_plain_folder_path(self, _input):
+        """Ask for a simple folder path rather than an rclone remote address."""
+        self.assertEqual(
+            _ask_google_drive_output_destination(),
+            "writings-sync-output:Writings/Notes",
+        )
+
+    @patch("builtins.input", return_value="")
+    def test_google_drive_output_destination_can_use_drive_root(self, _input):
+        """Allow the user to select the signed-in account's Drive root."""
+        self.assertEqual(
+            _ask_google_drive_output_destination(), "writings-sync-output:"
+        )
+
+    @patch("scripts.configure_secrets._rclone_configuration")
+    @patch(
+        "scripts.configure_secrets._rclone_config_for_remotes",
+        return_value="[writings-sync-output]\ntype = drive\n",
+    )
+    @patch(
+        "scripts.configure_secrets._ask_google_drive_output_destination",
+        return_value="writings-sync-output:Writings",
+    )
+    @patch(
+        "scripts.configure_secrets._google_drive_oauth_configuration",
+        return_value="[writings-sync-output]\ntype = drive\n",
+    )
+    @patch(
+        "scripts.configure_secrets._select_options",
+        return_value={"Google Drive"},
+    )
+    def test_google_drive_only_setup_uses_guided_sign_in(
+        self, _select, oauth_configuration, ask_destination, config_for_remotes,
+        rclone_configuration,
+    ):
+        """Keep first-time Google Drive output setup out of rclone's general menu."""
+        secrets = {}
+
+        _configure_outputs(secrets, no_browser=False)
+
+        self.assertEqual(
+            secrets,
+            {
+                "OUTPUT_GOOGLE_DRIVE_REMOTE": "writings-sync-output:Writings",
+                "RCLONE_CONFIG_CONTENT": "[writings-sync-output]\ntype = drive\n",
+            },
+        )
+        oauth_configuration.assert_called_once_with()
+        ask_destination.assert_called_once_with()
+        config_for_remotes.assert_called_once_with(
+            "[writings-sync-output]\ntype = drive\n", {"writings-sync-output"}
+        )
+        rclone_configuration.assert_not_called()
 
     @patch("scripts.configure_secrets.shutil.which", return_value="rclone")
     @patch("scripts.configure_secrets._run_captured", return_value="archive:\n")
@@ -334,6 +434,87 @@ class ConfigureSecretsTests(unittest.TestCase):
         run_setup.assert_called_once_with(
             no_browser=True, rclone_config=Path("rclone.conf")
         )
+
+    @patch("scripts.configure_secrets.apply_secrets", return_value=True)
+    @patch("scripts.configure_secrets._rclone_config_for_remotes")
+    @patch(
+        "scripts.configure_secrets._ask_google_drive_output_destination",
+        return_value="writings-sync-output:My writings",
+    )
+    @patch(
+        "scripts.configure_secrets._google_drive_oauth_configuration",
+        return_value=(
+            "[writings-sync-output]\ntype = drive\nscope = drive\n"
+            "token = oauth-token\n"
+        ),
+    )
+    @patch("scripts.configure_secrets._rclone_configuration")
+    @patch(
+        "scripts.configure_secrets._existing_github_secrets",
+        return_value={"GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON", "GEMINI_API_KEY"},
+    )
+    @patch("scripts.configure_secrets._processor_repository", return_value="owner/fork")
+    @patch("scripts.configure_secrets._ensure_github_cli")
+    def test_google_drive_output_update_changes_only_output_remote_and_config(
+        self,
+        _ensure_github_cli,
+        _processor_repository,
+        _existing_secrets,
+        _rclone_configuration,
+        oauth_configuration,
+        ask_destination,
+        config_for_remotes,
+        apply,
+    ):
+        """Repair the output authentication without regenerating source credentials."""
+        config_for_remotes.return_value = (
+            "[writings-sync-output]\ntype = drive\nscope = drive\n"
+            "token = oauth-token\n"
+        )
+
+        changed = update_google_drive_output_secrets()
+
+        self.assertTrue(changed)
+        self.assertEqual(
+            apply.call_args.args,
+            (
+                "owner/fork",
+                {
+                    "OUTPUT_GOOGLE_DRIVE_REMOTE": "writings-sync-output:My writings",
+                    "RCLONE_CONFIG_CONTENT": (
+                        "[writings-sync-output]\ntype = drive\nscope = drive\n"
+                        "token = oauth-token\n"
+                    ),
+                },
+                {"GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON", "GEMINI_API_KEY"},
+            ),
+        )
+        oauth_configuration.assert_called_once_with()
+        ask_destination.assert_called_once_with()
+        _rclone_configuration.assert_not_called()
+        config_for_remotes.assert_called_once_with(
+            "[writings-sync-output]\ntype = drive\nscope = drive\n"
+            "token = oauth-token\n",
+            {"writings-sync-output"},
+        )
+
+    @patch("scripts.configure_secrets.update_google_drive_output_secrets")
+    @patch("scripts.configure_secrets.run_setup")
+    def test_main_runs_output_only_update_and_forwards_config(
+        self, run_setup, update_output
+    ):
+        """Expose the narrow Drive output repair without running full setup."""
+        result = main(
+            [
+                "--update-google-drive-output",
+                "--rclone-config",
+                "oauth-rclone.conf",
+            ]
+        )
+
+        self.assertEqual(result, 0)
+        update_output.assert_called_once_with(Path("oauth-rclone.conf"))
+        run_setup.assert_not_called()
 
     @patch("scripts.configure_secrets.subprocess.run")
     @patch("scripts.configure_secrets._processor_repository", return_value="owner/fork")
