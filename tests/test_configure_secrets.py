@@ -3,8 +3,10 @@
 import json
 import subprocess
 import sys
+import tempfile
 import unittest
 import uuid
+from pathlib import Path
 from unittest.mock import patch
 
 from scripts.configure_secrets import (
@@ -15,8 +17,10 @@ from scripts.configure_secrets import (
     _ensure_github_cli,
     _existing_github_secrets,
     _register_remarkable_device,
+    _rclone_configuration,
     _rclone_config_for_remotes,
     apply_secrets,
+    main,
 )
 
 
@@ -158,6 +162,116 @@ class ConfigureSecretsTests(unittest.TestCase):
         self.assertIn("archive-token", selected)
         self.assertNotIn("[personal]", selected)
         self.assertNotIn("personal-token", selected)
+
+    def test_rclone_config_embeds_selected_service_account_file(self):
+        """Make service-account remotes portable to the GitHub Actions runner."""
+        credentials = {
+            "type": "service_account",
+            "private_key": "first line\nsecond line",
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            credential_path = Path(temporary) / "service-account.json"
+            credential_path.write_text(json.dumps(credentials), encoding="utf-8")
+            config = (
+                "[archive]\n"
+                "type = drive\n"
+                f"service_account_file = {credential_path}\n\n"
+                "[personal]\n"
+                "type = drive\n"
+                f"service_account_file = {credential_path}.missing\n"
+            )
+
+            selected = _rclone_config_for_remotes(config, {"archive"})
+
+        self.assertNotIn("service_account_file", selected)
+        self.assertIn(
+            "service_account_credentials = "
+            + json.dumps(credentials, separators=(",", ":")),
+            selected,
+        )
+        self.assertNotIn("[personal]", selected)
+
+    @patch("builtins.print")
+    @patch("builtins.input")
+    @patch("scripts.configure_secrets.shutil.which", return_value="rclone")
+    @patch("scripts.configure_secrets.subprocess.run")
+    @patch("scripts.configure_secrets._run_captured")
+    def test_rclone_setup_explains_service_account_steps(
+        self, run_captured, run, _which, continue_setup, printed
+    ):
+        """Prepare users for rclone's prompts before launching its configuration."""
+
+        def continue_when_ready(prompt):
+            self.assertIn("ready to configure rclone", prompt)
+            self.assertFalse(run.called)
+            return ""
+
+        continue_setup.side_effect = continue_when_ready
+        with tempfile.TemporaryDirectory() as temporary:
+            config_path = Path(temporary) / "rclone.conf"
+            config_path.write_text("[archive]\ntype = drive\n", encoding="utf-8")
+            run_captured.side_effect = ["archive:\n", str(config_path)]
+
+            _rclone_configuration()
+
+        guidance = " ".join(str(call.args[0]) for call in printed.call_args_list)
+        self.assertIn("OAuth (usually simplest)", guidance)
+        self.assertIn("leave service_account_file blank", guidance)
+        self.assertIn("full-access drive scope", guidance)
+        self.assertIn("download its JSON key", guidance)
+        self.assertIn("enter its full path", guidance)
+        self.assertIn("reuse the key from the Google Drive source setup", guidance)
+        self.assertIn("as Editor", guidance)
+        self.assertIn("OneDrive", guidance)
+        continue_setup.assert_called_once()
+        run.assert_called_once_with(["rclone", "config"], check=True)
+
+    @patch("scripts.configure_secrets.shutil.which", return_value="rclone")
+    @patch("scripts.configure_secrets._run_captured", return_value="archive:\n")
+    @patch("scripts.configure_secrets.subprocess.run")
+    @patch("builtins.input")
+    def test_rclone_uses_supplied_config_without_interactive_setup(
+        self, user_input, run, run_captured, _which
+    ):
+        """Use a supplied config for remote discovery without launching the config menu."""
+        with tempfile.TemporaryDirectory() as temporary:
+            config_path = Path(temporary) / "rclone.conf"
+            config_content = "[archive]\ntype = drive\ntoken = archive-token\n"
+            config_path.write_text(config_content, encoding="utf-8")
+
+            remotes, content = _rclone_configuration(config_path)
+
+        self.assertEqual(remotes, {"archive:"})
+        self.assertEqual(content, config_content)
+        run_captured.assert_called_once_with(
+            ["rclone", "--config", str(config_path), "listremotes"]
+        )
+        run.assert_not_called()
+        user_input.assert_not_called()
+
+    @patch("scripts.configure_secrets.run_setup")
+    def test_main_passes_rclone_config_path(self, run_setup):
+        """Expose the existing rclone config path through the setup command line."""
+        result = main(["--rclone-config", "rclone.conf", "--no-browser"])
+
+        self.assertEqual(result, 0)
+        run_setup.assert_called_once_with(
+            no_browser=True, rclone_config=Path("rclone.conf")
+        )
+
+    @patch("scripts.configure_secrets.shutil.which", return_value="rclone")
+    @patch("scripts.configure_secrets._run_captured")
+    def test_rclone_rejects_missing_supplied_config_before_running_rclone(
+        self, run_captured, _which
+    ):
+        """Fail clearly for a missing path without allowing rclone to create a config."""
+        with tempfile.TemporaryDirectory() as temporary:
+            config_path = Path(temporary) / "missing-rclone.conf"
+
+            with self.assertRaisesRegex(SetupError, "supplied rclone configuration"):
+                _rclone_configuration(config_path)
+
+        run_captured.assert_not_called()
 
     def test_rclone_config_rejects_missing_selected_remote(self):
         """Prevent incomplete config uploads when an output remote is not present."""

@@ -340,38 +340,73 @@ def _configure_gemini(secrets: dict[str, str], no_browser: bool) -> None:
     secrets["GEMINI_API_KEY"] = _required_hidden_value("Gemini API key")
 
 
-def _rclone_configuration() -> tuple[set[str], str]:
-    """Run rclone setup and read its config and remote names without displaying credentials."""
+def _rclone_configuration(config_path: Path | None = None) -> tuple[set[str], str]:
+    """Read an existing rclone config or run setup, without displaying credentials."""
     if not shutil.which("rclone"):
         raise SetupError(
             "Install rclone first (https://rclone.org/install/), then rerun the wizard."
         )
-    print(
-        "\nrclone config will now run. Create or edit the needed remote(s); "
-        "its OAuth flow may open a browser."
-    )
-    try:
-        subprocess.run(["rclone", "config"], check=True)
-    except (FileNotFoundError, subprocess.CalledProcessError) as error:
-        raise SetupError("rclone configuration did not complete successfully.") from error
-    remotes = _run_captured(["rclone", "listremotes"]).splitlines()
-    if not remotes:
-        raise SetupError("rclone has no remotes configured.")
-    print(f"Configured rclone remotes: {', '.join(remotes)}")
-    config_output = _run_captured(["rclone", "config", "file"])
-    config_path_text = config_output.splitlines()[-1].strip().strip('"')
-    path_prefix = "Configuration file is stored at:"
-    if config_path_text.startswith(path_prefix):
-        config_path_text = config_path_text[len(path_prefix) :].strip()
-    config_path = Path(config_path_text)
-    try:
-        content = config_path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as error:
-        raise SetupError(
-            "Could not read the rclone configuration file reported by rclone."
-        ) from error
-    if not content.strip():
-        raise SetupError("The rclone configuration file is empty.")
+    provided_config = config_path is not None
+    if provided_config:
+        config_path = config_path.expanduser()
+        print("\nUsing the supplied rclone configuration file.")
+        try:
+            content = config_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as error:
+            raise SetupError(
+                "Could not read the supplied rclone configuration file."
+            ) from error
+        if not content.strip():
+            raise SetupError("The supplied rclone configuration file is empty.")
+        remotes = _run_captured(
+            ["rclone", "--config", str(config_path), "listremotes"]
+        ).splitlines()
+        if not remotes:
+            raise SetupError("The supplied rclone configuration has no remotes.")
+        print(f"Configured rclone remotes: {', '.join(remotes)}")
+    else:
+        print(
+            "\nPrepare before rclone config starts. If you already have an output remote, "
+            "you can reuse it; otherwise rclone will guide you through creating one.\n\n"
+            "Google Drive — choose one sign-in method:\n"
+            "  OAuth (usually simplest): use browser sign-in and leave "
+            "service_account_file blank. Choose the full-access drive scope so the workflow "
+            "can write files.\n"
+            "  Service account: first create/select a Google Cloud project, enable the "
+            "Google Drive API, create a service account, and download its JSON key. You can "
+            "reuse the key from the Google Drive source setup. Share the output folder with "
+            "the service-account email as Editor; Viewer access to the source folder is not "
+            "enough. Keep the key file available and enter its full path when rclone asks "
+            "for service_account_file. This wizard embeds the key in the Actions config, "
+            "so the workflow will not need your local file path.\n\n"
+            "OneDrive: choose OneDrive as the storage type and follow its sign-in prompts.\n\n"
+            "When creating a remote, choose New remote, give it a name (for example, "
+            "gdrive), select the storage type, and follow the prompts. You can stop here "
+            "with Ctrl+C if you need to prepare credentials or share a folder first."
+        )
+        input("Press Enter when you are ready to configure rclone.")
+        try:
+            subprocess.run(["rclone", "config"], check=True)
+        except (FileNotFoundError, subprocess.CalledProcessError) as error:
+            raise SetupError("rclone configuration did not complete successfully.") from error
+        remotes = _run_captured(["rclone", "listremotes"]).splitlines()
+        if not remotes:
+            raise SetupError("rclone has no remotes configured.")
+        print(f"Configured rclone remotes: {', '.join(remotes)}")
+        config_output = _run_captured(["rclone", "config", "file"])
+        config_path_text = config_output.splitlines()[-1].strip().strip('"')
+        path_prefix = "Configuration file is stored at:"
+        if config_path_text.startswith(path_prefix):
+            config_path_text = config_path_text[len(path_prefix) :].strip()
+        config_path = Path(config_path_text)
+        try:
+            content = config_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as error:
+            raise SetupError(
+                "Could not read the rclone configuration file reported by rclone."
+            ) from error
+        if not content.strip():
+            raise SetupError("The rclone configuration file is empty.")
     return set(remotes), content
 
 
@@ -398,7 +433,49 @@ def _rclone_config_for_remotes(config_content: str, remote_names: set[str]) -> s
     selected_config = "".join(selected_lines).strip()
     if not selected_config:
         raise SetupError("The selected rclone remotes have no configuration sections.")
-    return selected_config + "\n"
+    return _inline_rclone_service_account_files(selected_config) + "\n"
+
+
+def _inline_rclone_service_account_files(config_content: str) -> str:
+    """Embed service-account credentials so remotes do not depend on local file paths."""
+    config_lines: list[str] = []
+    for line in config_content.splitlines(keepends=True):
+        line_content = line.rstrip("\r\n")
+        line_ending = line[len(line_content) :]
+        option = re.match(
+            r"^([ \t]*)service_account_file\s*=\s*(.*?)\s*$",
+            line_content,
+            re.IGNORECASE,
+        )
+        if not option or not option.group(2).strip():
+            config_lines.append(line)
+            continue
+
+        path_text = option.group(2).strip().strip("\"'")
+        credential_path = Path(os.path.expandvars(path_text)).expanduser()
+        try:
+            credential_content = credential_path.read_text(encoding="utf-8")
+            credentials = json.loads(credential_content)
+        except (OSError, UnicodeError, json.JSONDecodeError) as error:
+            raise SetupError(
+                "Could not read valid service-account credentials for a selected "
+                "rclone remote. Check that its service_account_file setting points "
+                "to an existing downloaded JSON key, then rerun the setup wizard."
+            ) from error
+        if not isinstance(credentials, dict):
+            raise SetupError(
+                "The service-account credentials for a selected rclone remote "
+                "must contain a JSON object."
+            )
+
+        inline_credentials = json.dumps(
+            credentials, separators=(",", ":"), ensure_ascii=False
+        )
+        config_lines.append(
+            f"{option.group(1)}"
+            f"service_account_credentials = {inline_credentials}{line_ending}"
+        )
+    return "".join(config_lines)
 
 
 def _ask_rclone_destination(label: str, remotes: set[str]) -> str:
@@ -417,14 +494,16 @@ def _ask_rclone_destination(label: str, remotes: set[str]) -> str:
         )
 
 
-def _configure_outputs(secrets: dict[str, str], no_browser: bool) -> None:
+def _configure_outputs(
+    secrets: dict[str, str], no_browser: bool, rclone_config: Path | None = None
+) -> None:
     """Collect the selected cloud and/or private GitHub output destination settings."""
     selected = _select_options(
         "Choose at least one output destination",
         {"g": "Google Drive", "o": "OneDrive", "h": "private GitHub repository"},
     )
     if "Google Drive" in selected or "OneDrive" in selected:
-        remotes, config_content = _rclone_configuration()
+        remotes, config_content = _rclone_configuration(rclone_config)
         selected_remotes: set[str] = set()
         if "Google Drive" in selected:
             google_drive_remote = _ask_rclone_destination("Google Drive output", remotes)
@@ -498,7 +577,9 @@ def apply_secrets(repository: str, secrets: dict[str, str], existing: set[str]) 
     return True
 
 
-def run_setup(no_browser: bool = False) -> bool:
+def run_setup(
+    no_browser: bool = False, rclone_config: Path | None = None
+) -> bool:
     """Collect the chosen configuration and apply it to the current processor fork."""
     print(
         "writings-sync setup. This wizard opens provider pages, but you create and authorize "
@@ -516,7 +597,7 @@ def run_setup(no_browser: bool = False) -> bool:
     if "reMarkable cloud" in sources:
         _configure_remarkable(secrets, no_browser)
     _configure_gemini(secrets, no_browser)
-    _configure_outputs(secrets, no_browser)
+    _configure_outputs(secrets, no_browser, rclone_config)
     existing = _existing_github_secrets(repository)
     return apply_secrets(repository, secrets, existing)
 
@@ -529,9 +610,18 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Print provider URLs instead of opening them automatically.",
     )
+    parser.add_argument(
+        "--rclone-config",
+        type=Path,
+        metavar="PATH",
+        help="Use an existing rclone config file instead of opening rclone config.",
+    )
     arguments = parser.parse_args(argv)
     try:
-        run_setup(no_browser=arguments.no_browser)
+        run_setup(
+            no_browser=arguments.no_browser,
+            rclone_config=arguments.rclone_config,
+        )
     except (SetupError, OSError, subprocess.CalledProcessError) as error:
         print(f"Setup stopped: {error}", file=sys.stderr)
         return 1
