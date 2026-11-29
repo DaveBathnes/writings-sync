@@ -12,6 +12,19 @@ import sys
 import tempfile
 from pathlib import Path
 
+if __package__:
+    from .integrations.rclone import (
+        publish_outputs as publish_rclone_outputs,
+        restore_outputs as restore_rclone_outputs,
+        validate_destinations as validate_rclone_destinations,
+    )
+else:
+    from integrations.rclone import (
+        publish_outputs as publish_rclone_outputs,
+        restore_outputs as restore_rclone_outputs,
+        validate_destinations as validate_rclone_destinations,
+    )
+
 
 OUTPUT_DIRECTORIES = (Path("Raw"), Path("reMarkable"), Path("Markdown"))
 
@@ -262,56 +275,6 @@ def _publish_github_outputs(
         temporary_directory.cleanup()
 
 
-def _rclone_environment(
-    config_content: str,
-) -> tuple[tempfile.TemporaryDirectory, dict[str, str]]:
-    """Write a temporary private rclone config and return its process environment."""
-    temporary_directory = tempfile.TemporaryDirectory(prefix="writings-rclone-")
-    config_path = Path(temporary_directory.name) / "rclone.conf"
-    config_path.write_text(config_content, encoding="utf-8")
-    if os.name != "nt":
-        config_path.chmod(0o600)
-    environment = os.environ.copy()
-    environment["RCLONE_CONFIG"] = str(config_path)
-    return temporary_directory, environment
-
-
-def _copy_with_rclone(command: list[str], environment: dict[str, str]) -> None:
-    """Run an rclone copy and explain the Drive service-account quota failure."""
-    try:
-        result = subprocess.run(
-            command,
-            check=True,
-            capture_output=True,
-            text=True,
-            env=environment,
-        )
-    except subprocess.CalledProcessError as error:
-        details = "\n".join(
-            value for value in (error.stdout, error.stderr) if isinstance(value, str)
-        )
-        if "storagequotaexceeded" in details.lower():
-            raise RuntimeError(
-                "Google Drive rejected this upload because the rclone remote is "
-                "using a service account without storage quota. For a My Drive "
-                "destination, configure rclone with Google OAuth for your own "
-                "account (not service_account_file), then update the output "
-                "secrets with `py scripts/configure_secrets.py "
-                "--update-google-drive-output`. Service-account uploads require "
-                "a Shared Drive or Workspace domain-wide delegation; sharing a "
-                "My Drive folder as Editor does not provide upload quota."
-            ) from error
-        if isinstance(error.stdout, str) and error.stdout:
-            print(error.stdout, end="")
-        if isinstance(error.stderr, str) and error.stderr:
-            print(error.stderr, end="", file=sys.stderr)
-        raise
-    if isinstance(result.stdout, str) and result.stdout:
-        print(result.stdout, end="")
-    if isinstance(result.stderr, str) and result.stderr:
-        print(result.stderr, end="", file=sys.stderr)
-
-
 def restore_outputs(
     source_root: Path,
     google_drive_remote: str,
@@ -375,37 +338,14 @@ def restore_outputs(
     github_repository = _validate_outputs(
         destinations, config_content, github_repository, github_token
     )
-    provider, remote = destinations[0]
-    temporary_directory, environment = _rclone_environment(config_content)
-    try:
-        for output_directory in missing_directories:
-            remote_path = f"{remote.rstrip('/')}/{output_directory.as_posix()}"
-            local_path = source_root / output_directory
-            local_path.mkdir(parents=True, exist_ok=True)
-            try:
-                subprocess.run(
-                    ["rclone", "mkdir", remote_path], check=True, env=environment
-                )
-                subprocess.run(
-                    ["rclone", "copy", remote_path, str(local_path)],
-                    check=True,
-                    env=environment,
-                )
-            except subprocess.CalledProcessError as error:
-                if not github_repository:
-                    raise
-                print(
-                    f"Warning: Could not restore {output_directory}/ from "
-                    f"{provider} ({remote}); continuing with GitHub or current "
-                    f"workspace data: {error}",
-                    file=sys.stderr,
-                )
-                continue
-            print(f"Restored {output_directory}/ from {provider} ({remote}).")
-            copied += 1
-    finally:
-        temporary_directory.cleanup()
-    return copied
+    validate_rclone_destinations(destinations, config_content)
+    return copied + restore_rclone_outputs(
+        destinations,
+        source_root,
+        missing_directories,
+        config_content,
+        github_is_configured=bool(github_repository),
+    )
 
 
 def publish_outputs(
@@ -431,6 +371,8 @@ def publish_outputs(
     github_repository = _validate_outputs(
         destinations, config_content, github_repository, github_token
     )
+    if destinations:
+        validate_rclone_destinations(destinations, config_content)
     output_directories = _selected_output_directories(
         _output_directories(google_drive_output_dir), only
     )
@@ -445,28 +387,12 @@ def publish_outputs(
         )
 
     if destinations:
-        temporary_directory, environment = _rclone_environment(config_content)
-        try:
-            for provider, remote in destinations:
-                for output_directory in output_directories:
-                    source_path = source_root / output_directory
-                    if not source_path.is_dir():
-                        continue
-                    destination = f"{remote.rstrip('/')}/{output_directory.as_posix()}"
-                    _copy_with_rclone(
-                        [
-                            "rclone",
-                            "copy",
-                            str(source_path),
-                            destination,
-                            "--create-empty-src-dirs",
-                        ],
-                        environment,
-                    )
-                    print(f"Published {output_directory}/ to {provider} ({remote}).")
-                    copied += 1
-        finally:
-            temporary_directory.cleanup()
+        copied += publish_rclone_outputs(
+            destinations,
+            source_root,
+            output_directories,
+            config_content,
+        )
     return copied
 
 

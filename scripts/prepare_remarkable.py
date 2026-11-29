@@ -75,6 +75,41 @@ def prepare_remarkable(source_dir: Path, destination: Path) -> int:
     return count
 
 
+def remarkable_document_paths(source_dir: Path) -> dict[str, Path]:
+    """Map document IDs to their original archive paths without the extension."""
+    if not source_dir.is_dir():
+        return {}
+
+    document_paths: dict[str, Path] = {}
+    for archive in sorted(source_dir.rglob("*")):
+        if (
+            not archive.is_file()
+            or archive.is_symlink()
+            or archive.suffix.casefold() not in ARCHIVE_SUFFIXES
+        ):
+            continue
+        try:
+            with zipfile.ZipFile(archive) as source:
+                document_ids = {
+                    member_path.stem
+                    for entry in source.infolist()
+                    if not entry.is_dir()
+                    and (member_path := _safe_member_path(entry.filename)) is not None
+                    and len(member_path.parts) == 1
+                    and member_path.suffix.casefold() == ".metadata"
+                }
+        except zipfile.BadZipFile as exc:
+            raise RuntimeError(f"Invalid reMarkable archive: {archive}") from exc
+
+        archive_path = archive.relative_to(source_dir).with_suffix("")
+        for document_id in document_ids:
+            # Match prepare_remarkable's sorted extraction order if an archived
+            # document exists in more than one folder after a move.
+            document_paths[document_id] = archive_path
+
+    return document_paths
+
+
 def split_remarkable_documents(source_dir: Path, destination_root: Path) -> list[Path]:
     """Copy each document into an isolated Xochitl root for Remarks processing."""
     if not source_dir.is_dir():

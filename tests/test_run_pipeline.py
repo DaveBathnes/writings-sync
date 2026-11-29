@@ -11,6 +11,8 @@ from scripts.run_pipeline import (
     RMAPI_REVISION,
     REMARKS_REVISION,
     REMARKS_NIXPKGS_REVISION,
+    REMARKABLE_RENDER_VERSION,
+    REMARKABLE_RENDER_VERSION_KEY,
     WorkflowConfigurationError,
     _configure_remarks_fontconfig,
     _prepare_rmapi,
@@ -68,6 +70,10 @@ class PipelineConfigurationTests(unittest.TestCase):
                 patch("scripts.run_pipeline.REPOSITORY_ROOT", runner_temp),
                 patch("scripts.run_pipeline._configure_remarks_fontconfig"),
                 patch("scripts.run_pipeline._run_script"),
+                patch(
+                    "scripts.integrations.remarkable.remarkable_document_paths",
+                    return_value={"note": Path("Work/Projects/Note")},
+                ),
                 patch("scripts.run_pipeline._run", side_effect=run) as run_command,
             ):
                 _render_remarks(input_directory, output_directory)
@@ -96,7 +102,7 @@ class PipelineConfigurationTests(unittest.TestCase):
             self.assertEqual(docker_run[image_index + 1 :], [
                 "/remarks_renderer.py",
                 "/in",
-                "/out",
+                "/out/Work/Projects",
                 "PAPER_PRO",
             ])
             self.assertEqual(
@@ -564,6 +570,41 @@ class PipelineConfigurationTests(unittest.TestCase):
             }
         )
 
+    def test_sync_rebuilds_an_old_render_version_without_source_changes(self):
+        """Refresh rendered output once when the rendering/Markdown format changes."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            markdown = root / "Markdown"
+            markdown.mkdir()
+            (markdown / ".transcription-state.json").write_text(
+                json.dumps({"_rendered_sources": ["reMarkable"]}),
+                encoding="utf-8",
+            )
+            with (
+                patch.dict(
+                    "os.environ",
+                    {
+                        "REMARKABLE_ENABLED": "true",
+                        "GOOGLE_DRIVE_ENABLED": "false",
+                    },
+                    clear=True,
+                ),
+                patch("scripts.run_pipeline.REPOSITORY_ROOT", root),
+                patch("scripts.run_pipeline._run_script"),
+                patch("scripts.run_pipeline._prepare_rmapi", return_value=(Path("rmapi"), Path("config"))),
+                patch("scripts.run_pipeline._sync_remarkable", return_value=False),
+                patch("scripts.run_pipeline._write_github_environment") as write_environment,
+            ):
+                sync_sources()
+
+        write_environment.assert_called_once_with(
+            {
+                "REMARKABLE_SOURCE_CHANGED": True,
+                "REMARKABLE_RENDER_REQUIRED": True,
+                "GOOGLE_DRIVE_SOURCE_CHANGED": False,
+            }
+        )
+
     def test_render_publishes_checkpoint_to_configured_github_output(self):
         """Save reMarkable PDFs and the render marker before the Gemini stage."""
         with tempfile.TemporaryDirectory() as temporary:
@@ -576,16 +617,18 @@ class PipelineConfigurationTests(unittest.TestCase):
                         "REMARKABLE_ENABLED": "true",
                         "REMARKABLE_SOURCE_CHANGED": "true",
                         "REMARKABLE_RENDER_REQUIRED": "true",
+                        "REMARKABLE_TOKEN_JSON": "obsolete-plugin-token",
                         "OUTPUT_GITHUB_REPOSITORY": "private-owner/private-writings",
                     },
                     clear=True,
                 ),
                 patch("scripts.run_pipeline.REPOSITORY_ROOT", root),
                 patch("scripts.run_pipeline._reset_directory"),
-                patch("scripts.run_pipeline._render_remarks"),
+                patch("scripts.run_pipeline._render_remarks") as render_remarks,
                 patch("scripts.run_pipeline._run_script") as run_script,
             ):
                 render_changed_sources()
+                render_remarks.assert_called_once()
                 self.assertEqual(
                     run_script.call_args_list[-1].args,
                     (
@@ -603,6 +646,9 @@ class PipelineConfigurationTests(unittest.TestCase):
                     )
                 )
                 self.assertIn("reMarkable", state["_rendered_sources"])
+                self.assertEqual(
+                    state[REMARKABLE_RENDER_VERSION_KEY], REMARKABLE_RENDER_VERSION
+                )
 
     def test_transcription_failure_checkpoints_markdown_to_github(self):
         """Publish saved Gemini page progress before propagating a failed stage."""
@@ -739,6 +785,7 @@ class PipelineConfigurationTests(unittest.TestCase):
                     {
                         "_pending_sources": ["reMarkable"],
                         "_rendered_sources": ["reMarkable"],
+                        REMARKABLE_RENDER_VERSION_KEY: REMARKABLE_RENDER_VERSION,
                     }
                 ),
                 encoding="utf-8",
@@ -933,7 +980,6 @@ class PipelineConfigurationTests(unittest.TestCase):
         self.assertFalse(flags["REMARKABLE_ENABLED"])
         self.assertTrue(flags["RCLONE_CONFIGURED"])
         self.assertFalse(flags["GITHUB_OUTPUT_CONFIGURED"])
-        self.assertFalse(flags["REMARKABLE_TOKEN_CONFIGURED"])
         self.assertFalse(flags["REMARKABLE_SOURCE_CHANGED"])
 
     def test_remarkable_and_github_output_do_not_require_rclone(self):
@@ -951,7 +997,7 @@ class PipelineConfigurationTests(unittest.TestCase):
         self.assertTrue(flags["REMARKABLE_ENABLED"])
         self.assertFalse(flags["RCLONE_CONFIGURED"])
         self.assertTrue(flags["GITHUB_OUTPUT_CONFIGURED"])
-        self.assertTrue(flags["REMARKABLE_TOKEN_CONFIGURED"])
+        self.assertNotIn("REMARKABLE_TOKEN_CONFIGURED", flags)
 
     def test_google_drive_source_requires_both_credentials(self):
         """Reject partially configured Google Drive source credentials."""

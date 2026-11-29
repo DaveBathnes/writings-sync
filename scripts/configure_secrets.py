@@ -28,7 +28,6 @@ MANAGED_SECRETS = frozenset(
         "RMAPI_CONFIG_YAML",
         "RMAPI_DEVICE_TOKEN",
         "RMAPI_USER_TOKEN",
-        "REMARKABLE_TOKEN_JSON",
         "GEMINI_API_KEY",
         "GEMINI_MODEL",
         "RCLONE_CONFIG_CONTENT",
@@ -357,29 +356,6 @@ def _configure_remarkable(
         device_code = _required_hidden_value("reMarkable one-time device code")
         secrets["RMAPI_DEVICE_TOKEN"] = _register_remarkable_device(device_code)
 
-    if "REMARKABLE_TOKEN_JSON" in existing:
-        configure_renderer = _yes_no(
-            "Update the existing plugin token for the preferred-quality PDF renderer?",
-            default=False,
-        )
-    else:
-        configure_renderer = _yes_no(
-            "Configure the plugin token for its preferred-quality PDF renderer?",
-            default=False,
-        )
-    if configure_renderer:
-        _open_page(
-            "Remarkable Sync for Obsidian setup",
-            "https://github.com/TimDommett/Remarkable-Sync---Obsidian-Plugin",
-            no_browser,
-        )
-        print(
-            "In Obsidian desktop, install and enable the plugin, authenticate in its settings, "
-            "then provide the generated token.json file (usually ~/.remarkable-sync/token.json)."
-        )
-        secrets["REMARKABLE_TOKEN_JSON"] = _read_secret_file("the plugin's token.json file")
-
-
 def _configure_gemini(
     secrets: dict[str, str], no_browser: bool, existing: set[str] | None = None
 ) -> None:
@@ -616,13 +592,17 @@ def _ask_google_drive_output_destination() -> str:
 
 
 def _configure_outputs(
-    secrets: dict[str, str], no_browser: bool, rclone_config: Path | None = None
+    secrets: dict[str, str],
+    no_browser: bool,
+    rclone_config: Path | None = None,
+    existing_secrets: set[str] | None = None,
 ) -> None:
     """Collect the selected cloud and/or private GitHub output destination settings."""
     selected = _select_options(
         "Choose at least one output destination",
         {"g": "Google Drive", "o": "OneDrive", "h": "private GitHub repository"},
     )
+    _ensure_existing_cloud_outputs_selected(existing_secrets or set(), selected)
     if "Google Drive" in selected or "OneDrive" in selected:
         if selected == {"Google Drive"} and rclone_config is None:
             config_content = _google_drive_oauth_configuration()
@@ -677,6 +657,7 @@ def update_google_drive_output_secrets(
         "Only OUTPUT_GOOGLE_DRIVE_REMOTE and RCLONE_CONFIG_CONTENT will be changed; "
         "source credentials and all other Actions secrets will be left untouched."
     )
+    _ensure_existing_cloud_outputs_selected(existing, {"Google Drive"})
     if rclone_config is None:
         config_content = _google_drive_oauth_configuration()
         destination = _ask_google_drive_output_destination()
@@ -692,6 +673,30 @@ def update_google_drive_output_secrets(
         ),
     }
     return apply_secrets(repository, secrets, existing)
+
+
+def _ensure_existing_cloud_outputs_selected(
+    existing_secrets: set[str], selected: set[str]
+) -> None:
+    """Prevent replacing the shared rclone config while omitting an existing cloud output."""
+    output_secrets = {
+        "Google Drive": "OUTPUT_GOOGLE_DRIVE_REMOTE",
+        "OneDrive": "OUTPUT_ONEDRIVE_REMOTE",
+    }
+    omitted = sorted(
+        provider
+        for provider, secret in output_secrets.items()
+        if secret in existing_secrets and provider not in selected
+    )
+    if omitted and selected.intersection(output_secrets):
+        raise SetupError(
+            "The existing "
+            + " and ".join(omitted)
+            + " output shares RCLONE_CONFIG_CONTENT with the destination(s) being "
+            "updated. The new config would remove that remote and break its uploads. "
+            "Use the full setup, select every configured cloud destination, and provide "
+            "a config containing all of their remotes; no secrets have been changed."
+        )
 
 
 def _existing_github_secrets(repository: str) -> set[str]:
@@ -753,7 +758,7 @@ def run_setup(
     if "reMarkable cloud" in sources:
         _configure_remarkable(secrets, no_browser, existing)
     _configure_gemini(secrets, no_browser, existing)
-    _configure_outputs(secrets, no_browser, rclone_config)
+    _configure_outputs(secrets, no_browser, rclone_config, existing)
     return apply_secrets(repository, secrets, existing)
 
 

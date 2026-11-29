@@ -1,53 +1,146 @@
-"""Tests for device profile injection into the upstream Remarks renderer."""
+"""Tests for native reMarkable typed text detection and Markdown formatting."""
 
-import importlib
 import sys
+import tempfile
 import types
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
+
+from scripts.remarks_renderer import (
+    _is_typed_only,
+    _render_typed_paragraph,
+    _typed_text_payload,
+)
 
 
 class RemarksRendererTests(unittest.TestCase):
-    """Keep the wrapper's explicit hardware profiles aligned with invocation."""
+    """Keep typed-only detection conservative and typed paragraph structure intact."""
 
-    def test_device_profiles_match_supported_models_and_are_passed_to_remarks(self):
-        profiles = {"RM2": {"width": 1404, "height": 1872, "dpi": 226},
-                    "RMPP": {"width": 1620, "height": 2160, "dpi": 229}}
-        rmc_module = types.ModuleType("rmc")
-        rmc_module.__path__ = []
-        exporters_module = types.ModuleType("rmc.exporters")
-        exporters_module.__path__ = []
-        svg_module = types.ModuleType("rmc.exporters.svg")
-        svg_module.DEVICE_PROFILES = profiles
-        remarks_module = types.ModuleType("remarks")
-        remarks_module.run_remarks = Mock()
-        modules = {
-            "rmc": rmc_module,
-            "rmc.exporters": exporters_module,
-            "rmc.exporters.svg": svg_module,
-            "remarks": remarks_module,
-        }
+    def test_only_text_notebooks_bypass_pdf_rendering(self):
+        """A document with drawn page content or a non-notebook type keeps its PDF."""
+        text_only_pages = [{"paragraphs": ["Typed text"], "has_page_content": False}]
+        mixed_pages = [{"paragraphs": ["Typed text"], "has_page_content": True}]
 
-        with patch.dict(sys.modules, modules):
-            renderer = importlib.import_module("scripts.remarks_renderer")
-            for device, expected_profile, expected_dimensions in (
-                ("PAPER_PRO_MOVE", "RMPPM", (954, 1696, 264)),
-                ("PAPER_PURE", "RMPPURE", (1404, 1872, 226)),
+        self.assertTrue(_is_typed_only("notebook", text_only_pages))
+        self.assertFalse(_is_typed_only("pdf", text_only_pages))
+        self.assertFalse(_is_typed_only("notebook", mixed_pages))
+        self.assertFalse(
+            _is_typed_only(
+                "notebook",
+                [{"paragraphs": [], "has_page_content": False}],
+            )
+        )
+
+    def test_typed_paragraphs_use_readable_markdown_styles(self):
+        """Preserve headings, list markers, and inline emphasis with useful hierarchy."""
+        styles = SimpleNamespace(
+            HEADING=1,
+            BOLD=2,
+            BULLET=3,
+            BULLET2=4,
+            CHECKBOX=5,
+            CHECKBOX_CHECKED=6,
+        )
+
+        def paragraph(text, style, bold=False, italic=False):
+            segment = SimpleNamespace(
+                text=text,
+                formatting=SimpleNamespace(bold=bold, italic=italic),
+            )
+            return SimpleNamespace(
+                contents=[segment],
+                style=SimpleNamespace(legacy_style=SimpleNamespace(value=style)),
+            )
+
+        self.assertEqual(
+            _render_typed_paragraph(paragraph("Section", 1), styles),
+            "## Section",
+        )
+        self.assertEqual(
+            _render_typed_paragraph(paragraph("item", 3, bold=True, italic=True), styles),
+            "- _**item**_",
+        )
+        self.assertEqual(
+            _render_typed_paragraph(paragraph("nested item", 4), styles),
+            "  - nested item",
+        )
+        self.assertEqual(
+            _render_typed_paragraph(paragraph("Task", 5), styles),
+            "- [ ] Task",
+        )
+        self.assertEqual(
+            _render_typed_paragraph(paragraph("Done", 6), styles),
+            "- [x] Done",
+        )
+
+    def test_mixed_notebook_retains_native_typed_paragraphs(self):
+        """Keep typed paragraph structure available when page layers need rendering."""
+        segment = SimpleNamespace(
+            text="First paragraph.",
+            formatting=SimpleNamespace(bold=False, italic=False),
+        )
+        paragraph = SimpleNamespace(
+            contents=[segment],
+            style=SimpleNamespace(legacy_style=SimpleNamespace(value=0)),
+        )
+        renderer = SimpleNamespace(
+            paragraphs=[paragraph],
+            config=SimpleNamespace(),
+            layers=[SimpleNamespace(lines=[object()], images=[], glyph_ranges=[])],
+        )
+        pylibrm_lines = types.ModuleType("pylibrm_lines")
+        pylibrm_lines.SceneTree = SimpleNamespace(
+            from_document=Mock(return_value="scene-tree")
+        )
+        pylibrm_lines.Renderer = Mock(return_value=renderer)
+        text_module = types.ModuleType("pylibrm_lines.text")
+        text_module.ParagraphStyle = SimpleNamespace(
+            HEADING=1,
+            BOLD=2,
+            BULLET=3,
+            BULLET2=4,
+            CHECKBOX=5,
+            CHECKBOX_CHECKED=6,
+        )
+        pylibrm_lines.text = text_module
+
+        document = SimpleNamespace(
+            doc_type="notebook",
+            name="Mixed note",
+            pages=Mock(return_value=[("page-id", 0, None)]),
+        )
+        remarks_package = types.ModuleType("remarks")
+        remarks_package.__path__ = []
+        remarks_document = types.ModuleType("remarks.Document")
+        remarks_document.Document = Mock(return_value=document)
+        rm_api_package = types.ModuleType("rm_api")
+        rm_api_package.__path__ = []
+        rm_api_models = types.ModuleType("rm_api.models")
+        rm_api_models.LocalDocument = SimpleNamespace(
+            load_rmdoc=Mock(return_value="local-document")
+        )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            input_directory = Path(temporary)
+            (input_directory / "document-id.metadata").touch()
+            with patch.dict(
+                sys.modules,
+                {
+                    "pylibrm_lines": pylibrm_lines,
+                    "pylibrm_lines.text": text_module,
+                    "remarks": remarks_package,
+                    "remarks.Document": remarks_document,
+                    "rm_api": rm_api_package,
+                    "rm_api.models": rm_api_models,
+                },
             ):
-                with patch(
-                    "sys.argv",
-                    ["remarks_renderer", "/input", "/output", device],
-                ):
-                    renderer.main()
-                actual = profiles[expected_profile]
-                self.assertEqual(
-                    (actual["width"], actual["height"], actual["dpi"]),
-                    expected_dimensions,
-                )
-                self.assertEqual(
-                    remarks_module.run_remarks.call_args.kwargs["device"],
-                    expected_profile,
-                )
+                payload = _typed_text_payload(input_directory)
+
+        self.assertIsNotNone(payload)
+        self.assertFalse(payload["typed_only"])
+        self.assertEqual(payload["pages"][0]["paragraphs"], ["First paragraph."])
 
 
 if __name__ == "__main__":

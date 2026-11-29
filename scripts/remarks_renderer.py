@@ -3,12 +3,116 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
 from pathlib import Path
 
+
+def _is_typed_only(document_type: str, pages: list[dict]) -> bool:
+    """Return true only for notebooks with typed text and no page-layer content."""
+    return (
+        document_type == "notebook"
+        and any(page["paragraphs"] for page in pages)
+        and not any(page["has_page_content"] for page in pages)
+    )
+
+
+def _render_typed_paragraph(paragraph, paragraph_style) -> str:
+    """Render typed paragraphs in readable Markdown rather than the compact upstream template."""
+    segments = []
+    for segment in paragraph.contents:
+        text = segment.text
+        if segment.formatting.bold:
+            text = f"**{text}**"
+        if segment.formatting.italic:
+            text = f"_{text}_"
+        segments.append(text)
+    content = "".join(segments)
+    content = content.strip()
+    style = paragraph.style.legacy_style.value
+    if style == paragraph_style.HEADING:
+        return f"## {content}"
+    if style == paragraph_style.BOLD:
+        return f"**{content}**"
+    if style in {paragraph_style.BULLET, paragraph_style.BULLET2}:
+        indent = "  " if style == paragraph_style.BULLET2 else ""
+        return f"{indent}- {content}"
+    if style == paragraph_style.CHECKBOX:
+        return f"- [ ] {content}"
+    if style == paragraph_style.CHECKBOX_CHECKED:
+        return f"- [x] {content}"
+    return content
+
+
+def _typed_text_payload(input_directory: Path) -> dict | None:
+    """Read native typed paragraphs and identify documents that need no PDF."""
+    try:
+        import pylibrm_lines
+        from remarks.Document import Document
+        from pylibrm_lines.text import ParagraphStyle
+        from rm_api.models import LocalDocument
+    except ImportError:
+        return None
+
+    metadata_files = list(input_directory.glob("*.metadata"))
+    if len(metadata_files) != 1:
+        return None
+
+    try:
+        document = Document(metadata_files[0])
+        if document.doc_type != "notebook":
+            return None
+        local_document = LocalDocument.load_rmdoc(input_directory)
+        pages = []
+        for page_uuid, page_index, _ in sorted(
+            document.pages(), key=lambda page: page[1]
+        ):
+            tree = pylibrm_lines.SceneTree.from_document(local_document, page_uuid)
+            renderer = pylibrm_lines.Renderer(tree)
+            paragraphs = [
+                rendered
+                for paragraph in (renderer.paragraphs or [])
+                if (rendered := _render_typed_paragraph(paragraph, ParagraphStyle))
+            ]
+            renderer.config.use_whitelist = True
+            renderer.config.follow_rules_in_json = True
+            page_layers = renderer.layers or []
+            has_page_content = any(
+                layer.lines or layer.images or layer.glyph_ranges
+                for layer in page_layers
+            )
+            pages.append(
+                {
+                    "page": page_index + 1,
+                    "paragraphs": paragraphs,
+                    "has_page_content": has_page_content,
+                }
+            )
+        if not any(page["paragraphs"] for page in pages):
+            return None
+    except Exception as error:
+        logging.warning(
+            "Could not safely identify typed-only content in %s; using the normal "
+            "renderer instead: %s",
+            metadata_files[0].name,
+            error,
+        )
+        return None
+
+    return {
+        "document_id": metadata_files[0].stem,
+        "title": document.name,
+        "typed_only": _is_typed_only(document.doc_type, pages),
+        "pages": [
+            {"page": page["page"], "paragraphs": page["paragraphs"]}
+            for page in pages
+        ],
+    }
+
+
 def main() -> None:
-    """Use a selected device profile for notebook pages without backing PDFs."""
+    """Use selected device profiles and bypass PDF rendering for typed-only notes."""
     os.environ.setdefault("XDG_CACHE_HOME", "/tmp/.cache")
     Path(os.environ["XDG_CACHE_HOME"]).mkdir(parents=True, exist_ok=True)
 
@@ -29,6 +133,19 @@ def main() -> None:
         choices=("PAPER_PRO", "PAPER_PRO_MOVE", "PAPER_PURE"),
     )
     args = parser.parse_args()
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+
+    typed_text = _typed_text_payload(args.input_dir)
+    if typed_text:
+        suffix = ".typed-only.json" if typed_text["typed_only"] else ".typed-text.json"
+        marker = args.output_dir / f"{typed_text['document_id']}{suffix}"
+        marker.write_text(
+            json.dumps(typed_text, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        if typed_text["typed_only"]:
+            print(f"Using native Markdown for typed-only notebook {typed_text['title']}.")
+            return
 
     from remarks import run_remarks
 

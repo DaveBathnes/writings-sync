@@ -7,6 +7,7 @@ from pathlib import Path
 
 from scripts.prepare_remarkable import (
     prepare_remarkable,
+    remarkable_document_paths,
     split_remarkable_documents,
 )
 
@@ -49,6 +50,20 @@ class PrepareRemarkableTests(unittest.TestCase):
             self.assertEqual(prepare_remarkable(source, destination), 2)
             self.assertTrue((destination / "note.metadata").exists())
             self.assertTrue((destination / "note.content").exists())
+
+    def test_maps_document_id_to_original_archive_folder(self):
+        """Recover the source hierarchy from the metadata inside each archive."""
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "cloud"
+            archive = source / "Work" / "Projects" / "Typed note.rmdoc"
+            archive.parent.mkdir(parents=True)
+            with zipfile.ZipFile(archive, "w") as notebook:
+                notebook.writestr("abc.metadata", '{"type":"DocumentType"}')
+
+            self.assertEqual(
+                remarkable_document_paths(source),
+                {"abc": Path("Work/Projects/Typed note")},
+            )
 
     def test_splits_documents_with_only_their_own_page_files(self):
         """Give each Remarks invocation one matching metadata and page namespace."""

@@ -135,7 +135,7 @@ class ConfigureSecretsTests(unittest.TestCase):
     @patch("builtins.print")
     @patch("scripts.configure_secrets._open_page")
     @patch("scripts.configure_secrets._register_remarkable_device")
-    @patch("scripts.configure_secrets._yes_no", side_effect=[True, False])
+    @patch("scripts.configure_secrets._yes_no", return_value=True)
     def test_remarkable_setup_reuses_existing_device_token(
         self, yes_no, register, open_page, _print
     ):
@@ -151,7 +151,10 @@ class ConfigureSecretsTests(unittest.TestCase):
         self.assertEqual(secrets, {})
         register.assert_not_called()
         open_page.assert_not_called()
-        self.assertEqual(yes_no.call_count, 2)
+        yes_no.assert_called_once_with(
+            "Reuse the existing reMarkable device token?", default=True
+        )
+        self.assertNotIn("REMARKABLE_TOKEN_JSON", MANAGED_SECRETS)
 
     @patch("scripts.configure_secrets._open_page")
     @patch("scripts.configure_secrets._required_hidden_value")
@@ -402,6 +405,24 @@ class ConfigureSecretsTests(unittest.TestCase):
         )
         rclone_configuration.assert_not_called()
 
+    @patch("scripts.configure_secrets._google_drive_oauth_configuration")
+    @patch(
+        "scripts.configure_secrets._select_options",
+        return_value={"Google Drive"},
+    )
+    def test_setup_refuses_to_drop_existing_unselected_cloud_remote(
+        self, _select, oauth_configuration
+    ):
+        """Keep a single-provider setup from replacing another output's shared config."""
+        with self.assertRaisesRegex(SetupError, "OneDrive.*RCLONE_CONFIG_CONTENT"):
+            _configure_outputs(
+                {},
+                no_browser=False,
+                existing_secrets={"OUTPUT_ONEDRIVE_REMOTE"},
+            )
+
+        oauth_configuration.assert_not_called()
+
     @patch("scripts.configure_secrets.shutil.which", return_value="rclone")
     @patch("scripts.configure_secrets._run_captured", return_value="archive:\n")
     @patch("scripts.configure_secrets.subprocess.run")
@@ -497,6 +518,22 @@ class ConfigureSecretsTests(unittest.TestCase):
             "token = oauth-token\n",
             {"writings-sync-output"},
         )
+
+    @patch("scripts.configure_secrets._google_drive_oauth_configuration")
+    @patch(
+        "scripts.configure_secrets._existing_github_secrets",
+        return_value={"OUTPUT_ONEDRIVE_REMOTE"},
+    )
+    @patch("scripts.configure_secrets._processor_repository", return_value="owner/fork")
+    @patch("scripts.configure_secrets._ensure_github_cli")
+    def test_google_drive_repair_refuses_to_remove_existing_onedrive_config(
+        self, _ensure_github_cli, _processor_repository, _existing_secrets, oauth
+    ):
+        """Do not overwrite a shared config when the other cloud output remains active."""
+        with self.assertRaisesRegex(SetupError, "OneDrive.*RCLONE_CONFIG_CONTENT"):
+            update_google_drive_output_secrets()
+
+        oauth.assert_not_called()
 
     @patch("scripts.configure_secrets.update_google_drive_output_secrets")
     @patch("scripts.configure_secrets.run_setup")

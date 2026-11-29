@@ -1,0 +1,169 @@
+"""rclone operations for Google Drive and OneDrive output destinations."""
+
+from __future__ import annotations
+
+import configparser
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+Destination = tuple[str, str]
+
+
+def validate_destinations(destinations: list[Destination], config_content: str) -> None:
+    """Ensure every configured cloud output has a matching rclone section."""
+    config = configparser.RawConfigParser(interpolation=None, strict=False)
+    try:
+        config.read_string(config_content)
+    except configparser.Error as error:
+        raise RuntimeError(
+            "RCLONE_CONFIG_CONTENT is not a valid rclone configuration."
+        ) from error
+
+    missing = [
+        (provider, remote.partition(":")[0])
+        for provider, remote in destinations
+        if remote.partition(":")[0] not in config.sections()
+    ]
+    if missing:
+        details = ", ".join(
+            f"{provider} ({remote})" for provider, remote in missing
+        )
+        raise RuntimeError(
+            "RCLONE_CONFIG_CONTENT is missing the rclone remote section required by "
+            f"{details}. Each configured output destination must have a matching "
+            "section in the shared rclone config. This can happen when a one-provider "
+            "repair replaces the config while another cloud output remains configured; "
+            "update the config to include every configured cloud remote, or remove an "
+            "unused output destination secret."
+        )
+
+
+def create_environment(config_content: str) -> tuple[tempfile.TemporaryDirectory, dict[str, str]]:
+    """Write a temporary private rclone config and return its process environment."""
+    temporary_directory = tempfile.TemporaryDirectory(prefix="writings-rclone-")
+    config_path = Path(temporary_directory.name) / "rclone.conf"
+    config_path.write_text(config_content, encoding="utf-8")
+    if os.name != "nt":
+        config_path.chmod(0o600)
+    environment = os.environ.copy()
+    environment["RCLONE_CONFIG"] = str(config_path)
+    return temporary_directory, environment
+
+
+def _copy(command: list[str], environment: dict[str, str]) -> None:
+    """Run an rclone copy and explain the Drive service-account quota failure."""
+    try:
+        result = subprocess.run(
+            command,
+            check=True,
+            capture_output=True,
+            text=True,
+            env=environment,
+        )
+    except subprocess.CalledProcessError as error:
+        details = "\n".join(
+            value for value in (error.stdout, error.stderr) if isinstance(value, str)
+        )
+        if "storagequotaexceeded" in details.lower():
+            raise RuntimeError(
+                "Google Drive rejected this upload because the rclone remote is "
+                "using a service account without storage quota. For a My Drive "
+                "destination, configure rclone with Google OAuth for your own "
+                "account (not service_account_file), then update the output "
+                "secrets with `py scripts/configure_secrets.py "
+                "--update-google-drive-output`. Service-account uploads require "
+                "a Shared Drive or Workspace domain-wide delegation; sharing a "
+                "My Drive folder as Editor does not provide upload quota."
+            ) from error
+        if isinstance(error.stdout, str) and error.stdout:
+            print(error.stdout, end="")
+        if isinstance(error.stderr, str) and error.stderr:
+            print(error.stderr, end="", file=sys.stderr)
+        raise
+    if isinstance(result.stdout, str) and result.stdout:
+        print(result.stdout, end="")
+    if isinstance(result.stderr, str) and result.stderr:
+        print(result.stderr, end="", file=sys.stderr)
+
+
+def restore_outputs(
+    destinations: list[Destination],
+    source_root: Path,
+    missing_directories: list[Path],
+    config_content: str,
+    github_is_configured: bool,
+) -> int:
+    """Restore missing local output folders from the first configured cloud remote."""
+    if not destinations or not missing_directories:
+        return 0
+    provider, remote = destinations[0]
+    temporary_directory, environment = create_environment(config_content)
+    restored = 0
+    try:
+        for output_directory in missing_directories:
+            remote_path = f"{remote.rstrip('/')}/{output_directory.as_posix()}"
+            local_path = source_root / output_directory
+            local_path.mkdir(parents=True, exist_ok=True)
+            try:
+                subprocess.run(
+                    ["rclone", "mkdir", remote_path], check=True, env=environment
+                )
+                subprocess.run(
+                    ["rclone", "copy", remote_path, str(local_path)],
+                    check=True,
+                    env=environment,
+                )
+            except subprocess.CalledProcessError as error:
+                if not github_is_configured:
+                    raise
+                print(
+                    f"Warning: Could not restore {output_directory}/ from "
+                    f"{provider} ({remote}); continuing with GitHub or current "
+                    f"workspace data: {error}",
+                    file=sys.stderr,
+                )
+                continue
+            print(f"Restored {output_directory}/ from {provider} ({remote}).")
+            restored += 1
+    finally:
+        temporary_directory.cleanup()
+    return restored
+
+
+def publish_outputs(
+    destinations: list[Destination],
+    source_root: Path,
+    output_directories: tuple[Path, ...],
+    config_content: str,
+) -> int:
+    """Copy managed folders to each configured rclone-backed cloud destination."""
+    if not destinations:
+        return 0
+    temporary_directory, environment = create_environment(config_content)
+    copied = 0
+    try:
+        for provider, remote in destinations:
+            for output_directory in output_directories:
+                source_path = source_root / output_directory
+                if not source_path.is_dir():
+                    continue
+                destination = f"{remote.rstrip('/')}/{output_directory.as_posix()}"
+                _copy(
+                    [
+                        "rclone",
+                        "copy",
+                        str(source_path),
+                        destination,
+                        "--create-empty-src-dirs",
+                    ],
+                    environment,
+                )
+                print(f"Published {output_directory}/ to {provider} ({remote}).")
+                copied += 1
+    finally:
+        temporary_directory.cleanup()
+    return copied

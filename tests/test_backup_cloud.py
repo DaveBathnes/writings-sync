@@ -63,7 +63,12 @@ class OutputPublishingTests(unittest.TestCase):
                 patch("scripts.publish_outputs.shutil.which", return_value="rclone"),
                 patch("scripts.publish_outputs.subprocess.run") as run,
             ):
-                count = publish_outputs(source_root, "gdrive:Writings", "", "config")
+                count = publish_outputs(
+                    source_root,
+                    "gdrive:Writings",
+                    "",
+                    "[gdrive]\ntype = drive\n",
+                )
 
         self.assertEqual(count, 1)
         run.assert_called_once()
@@ -81,7 +86,7 @@ class OutputPublishingTests(unittest.TestCase):
                     source_root,
                     "gdrive:Writings",
                     "",
-                    "config",
+                    "[gdrive]\ntype = drive\n",
                     google_drive_output_dir=Path("Boox"),
                 )
 
@@ -103,7 +108,7 @@ class OutputPublishingTests(unittest.TestCase):
                     source_root,
                     "gdrive:Writings",
                     "",
-                    "config",
+                    "[gdrive]\ntype = drive\n",
                     google_drive_output_dir=Path("Boox"),
                     only=(Path("Markdown"), Path("Boox")),
                 )
@@ -124,7 +129,7 @@ class OutputPublishingTests(unittest.TestCase):
                 Path("."),
                 "gdrive:Writings",
                 "",
-                "config",
+                "[gdrive]\ntype = drive\n",
                 only=(Path("unrelated"),),
             )
 
@@ -137,6 +142,30 @@ class OutputPublishingTests(unittest.TestCase):
         """Reject configured destinations when rclone credentials are missing."""
         with self.assertRaisesRegex(RuntimeError, "RCLONE_CONFIG_CONTENT"):
             publish_outputs(Path("."), "gdrive:Writings", "", "")
+
+    def test_missing_remote_section_fails_before_github_or_cloud_publish(self):
+        """Reject a stale shared config before starting any destination copies."""
+        with (
+            patch(
+                "scripts.publish_outputs.shutil.which",
+                side_effect=lambda name: name,
+            ),
+            patch("scripts.publish_outputs._publish_github_outputs") as publish_github,
+            self.assertRaisesRegex(
+                RuntimeError,
+                "missing the rclone remote section required by OneDrive.*shared rclone config",
+            ),
+        ):
+            publish_outputs(
+                Path("."),
+                "gdrive:Writings",
+                "onedrive:Documents/Writings",
+                "[gdrive]\ntype = drive\n",
+                github_repository="owner/archive",
+                github_token="token",
+            )
+
+        publish_github.assert_not_called()
 
     def test_explains_google_service_account_storage_quota_failure(self):
         """Explain how to fix Drive uploads rejected for lacking service-account quota."""
@@ -156,7 +185,12 @@ class OutputPublishingTests(unittest.TestCase):
                 patch("scripts.publish_outputs.subprocess.run", side_effect=error),
                 self.assertRaisesRegex(RuntimeError, "Google OAuth.*Shared Drive"),
             ):
-                publish_outputs(source_root, "gdrive:Writings", "", "config")
+                publish_outputs(
+                    source_root,
+                    "gdrive:Writings",
+                    "",
+                    "[gdrive]\ntype = drive\n",
+                )
 
     def test_publishes_changes_to_private_github_repository(self):
         """Commit managed output folders while retaining unrelated repository files."""
@@ -579,7 +613,7 @@ class OutputPublishingTests(unittest.TestCase):
                     Path(temporary),
                     "gdrive:Primary",
                     "onedrive:Secondary",
-                    "config",
+                    "[gdrive]\ntype = drive\n[onedrive]\ntype = onedrive\n",
                 )
 
         self.assertEqual(count, 4)

@@ -7,14 +7,21 @@ import sys
 import tempfile
 import types
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from scripts.transcribe_pdfs import (
+from scripts.integrations.gemini import (
     GeminiTranscriber,
-    _build_transcription_prompt,
+    TransientGeminiError,
     _gemini_request_interval_seconds,
+    build_transcription_prompt as _build_transcription_prompt,
+)
+from scripts.transcribe_pdfs import (
+    MARKDOWN_FORMAT_VERSION,
     _load_google_drive_metadata,
+    _split_frontmatter,
     format_page_transcriptions,
     transcribe_pdf_sources,
 )
@@ -103,11 +110,11 @@ class TranscriptionFormattingTests(unittest.TestCase):
                     {"google": google_module, "google.genai": genai_module},
                 ),
                 patch(
-                    "scripts.transcribe_pdfs.time.monotonic",
+                    "scripts.integrations.gemini.time.monotonic",
                     side_effect=lambda: clock.now,
                 ),
                 patch(
-                    "scripts.transcribe_pdfs.time.sleep", side_effect=fake_sleep
+                    "scripts.integrations.gemini.time.sleep", side_effect=fake_sleep
                 ),
             ):
                 transcriber.transcribe_page(image_path, 1, "Test", "Google Drive")
@@ -148,7 +155,7 @@ class TranscriptionFormattingTests(unittest.TestCase):
                     sys.modules,
                     {"google": google_module, "google.genai": genai_module},
                 ),
-                patch("scripts.transcribe_pdfs.time.sleep"),
+                patch("scripts.integrations.gemini.time.sleep"),
             ):
                 transcription = transcriber.transcribe_page(
                     image_path, 1, "Test note", "Google Drive"
@@ -156,6 +163,111 @@ class TranscriptionFormattingTests(unittest.TestCase):
 
         self.assertEqual(transcription, "transcribed")
         self.assertEqual(models.generate_content.call_count, 5)
+
+    def test_gemini_honors_server_retry_delay_for_rate_limit_errors(self):
+        """Wait for Gemini's suggested cooldown instead of retrying a 429 too early."""
+        class RateLimitError(Exception):
+            code = 429
+            details = {
+                "error": {
+                    "details": [
+                        {
+                            "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                            "retryDelay": "53.25s",
+                        }
+                    ]
+                }
+            }
+
+        genai_types = types.ModuleType("google.genai.types")
+        genai_types.Part = types.SimpleNamespace(
+            from_bytes=Mock(return_value="image-part")
+        )
+        genai_module = types.ModuleType("google.genai")
+        genai_module.types = genai_types
+        google_module = types.ModuleType("google")
+        google_module.__path__ = []
+        google_module.genai = genai_module
+        models = Mock()
+        models.generate_content.side_effect = [
+            RateLimitError("rate limited"),
+            types.SimpleNamespace(text="transcribed"),
+        ]
+        transcriber = GeminiTranscriber.__new__(GeminiTranscriber)
+        transcriber.client = types.SimpleNamespace(models=models)
+        transcriber.model = "test-model"
+        transcriber.request_interval_seconds = 0
+        log_output = StringIO()
+
+        with tempfile.TemporaryDirectory() as temporary:
+            image_path = Path(temporary) / "page.jpg"
+            image_path.write_bytes(b"page image")
+            with (
+                patch.dict(
+                    sys.modules,
+                    {"google": google_module, "google.genai": genai_module},
+                ),
+                patch("scripts.integrations.gemini.time.sleep") as sleep,
+                redirect_stdout(log_output),
+            ):
+                transcription = transcriber.transcribe_page(
+                    image_path, 1, "Test note", "Google Drive"
+                )
+
+        self.assertEqual(transcription, "transcribed")
+        self.assertEqual(models.generate_content.call_count, 2)
+        sleep.assert_called_once_with(53.25)
+        self.assertIn("HTTP 429", log_output.getvalue())
+        self.assertIn("rate limited", log_output.getvalue())
+
+    def test_gemini_defers_when_server_retry_delay_exceeds_inline_limit(self):
+        """Avoid tying up an Actions runner for a long server-requested cooldown."""
+        class RateLimitError(Exception):
+            code = 429
+            details = {
+                "error": {
+                    "details": [
+                        {
+                            "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                            "retryDelay": "3600s",
+                        }
+                    ]
+                }
+            }
+
+        genai_types = types.ModuleType("google.genai.types")
+        genai_types.Part = types.SimpleNamespace(
+            from_bytes=Mock(return_value="image-part")
+        )
+        genai_module = types.ModuleType("google.genai")
+        genai_module.types = genai_types
+        google_module = types.ModuleType("google")
+        google_module.__path__ = []
+        google_module.genai = genai_module
+        models = Mock()
+        models.generate_content.side_effect = RateLimitError("quota exhausted")
+        transcriber = GeminiTranscriber.__new__(GeminiTranscriber)
+        transcriber.client = types.SimpleNamespace(models=models)
+        transcriber.model = "test-model"
+        transcriber.request_interval_seconds = 0
+
+        with tempfile.TemporaryDirectory() as temporary:
+            image_path = Path(temporary) / "page.jpg"
+            image_path.write_bytes(b"page image")
+            with (
+                patch.dict(
+                    sys.modules,
+                    {"google": google_module, "google.genai": genai_module},
+                ),
+                patch("scripts.integrations.gemini.time.sleep") as sleep,
+                self.assertRaisesRegex(TransientGeminiError, "3600 seconds"),
+            ):
+                transcriber.transcribe_page(
+                    image_path, 1, "Test note", "Google Drive"
+                )
+
+        self.assertEqual(models.generate_content.call_count, 1)
+        sleep.assert_not_called()
 
     def test_google_sdk_retries_are_disabled_to_avoid_nested_retry_loops(self):
         """Keep the script's bounded retry policy from multiplying SDK retries."""
@@ -221,7 +333,7 @@ class TranscriptionFormattingTests(unittest.TestCase):
                     sys.modules,
                     {"google": google_module, "google.genai": genai_module},
                 ),
-                patch("scripts.transcribe_pdfs.time.sleep") as sleep,
+                patch("scripts.integrations.gemini.time.sleep") as sleep,
                 self.assertRaises(BadRequestError),
             ):
                 transcriber.transcribe_page(
@@ -263,7 +375,7 @@ class TranscriptionFormattingTests(unittest.TestCase):
                     sys.modules,
                     {"google": google_module, "google.genai": genai_module},
                 ),
-                patch("scripts.transcribe_pdfs.time.sleep") as sleep,
+                patch("scripts.integrations.gemini.time.sleep") as sleep,
             ):
                 transcription = transcriber.transcribe_page(
                     image_path, 1, "Test note", "Google Drive"
@@ -447,11 +559,16 @@ class TranscriptionFormattingTests(unittest.TestCase):
             cache_input.update(b"")
             cache_input.update(b"{}")
             cache_input.update(b"{}")
+            note_cache_input = hashlib.sha256()
+            note_cache_input.update(cache_input.hexdigest().encode("utf-8"))
+            note_cache_input.update(b"")
+            note_cache_input.update(str(MARKDOWN_FORMAT_VERSION).encode("ascii"))
             (output / ".transcription-state.json").write_text(
                 json.dumps(
                     {
                         "Google Drive/Today.pdf": {
                             "input_hash": cache_input.hexdigest(),
+                            "note_hash": note_cache_input.hexdigest(),
                             "model": "test-model",
                         }
                     }
@@ -549,6 +666,114 @@ class TranscriptionFormattingTests(unittest.TestCase):
             self.assertIn("Handwritten text.", note)
             self.assertFalse((note_path.parent / "Weekly Notes _obsidian.md").exists())
 
+    def test_native_typed_paragraphs_replace_flattened_remarks_markdown(self):
+        """Use native paragraph boundaries instead of the flattened Remarks text."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            google_drive = root / "GoogleDrive"
+            google_drive.mkdir()
+            remarkable = root / "reMarkable"
+            pdf_path = remarkable / "Work" / "1. Introduction.pdf"
+            pdf_path.parent.mkdir(parents=True)
+            pdf_path.write_bytes(b"PDF contents")
+            remarks = root / "remarks"
+            remarks_directory = remarks / "Work"
+            remarks_directory.mkdir(parents=True)
+            (remarks_directory / "1. Introduction _obsidian.md").write_text(
+                "---\ntitle: 1. Introduction\n---\n\n"
+                "> [!WARNING] generated by the source\n\n"
+                "#### Typed text\n\nFlattened paragraphs from the source.",
+                encoding="utf-8",
+            )
+            output = root / "Markdown"
+            persisted_marker = (
+                output
+                / ".remarkable-typed-text"
+                / "Work"
+                / "document-id.typed-text.json"
+            )
+            persisted_marker.parent.mkdir(parents=True)
+            persisted_marker.write_text(
+                json.dumps(
+                    {
+                        "title": "1. Introduction",
+                        "pages": [
+                            {
+                                "page": 1,
+                                "paragraphs": [
+                                    "## Introduction",
+                                    "First clear paragraph.",
+                                    "Second clear paragraph.",
+                                ],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            native_metadata, native_body = _split_frontmatter(
+                (remarks_directory / "1. Introduction _obsidian.md").read_text(
+                    encoding="utf-8"
+                )
+            )
+            previous_input = hashlib.sha256()
+            previous_input.update(b"PDF contents")
+            previous_input.update(native_body.encode("utf-8"))
+            previous_input.update(
+                json.dumps(native_metadata, sort_keys=True, default=str).encode("utf-8")
+            )
+            previous_input.update(b"{}")
+            previous_note = output / "reMarkable" / "Work" / "1. Introduction.md"
+            previous_note.parent.mkdir(parents=True)
+            previous_note.write_text(
+                "---\ntitle: 1. Introduction\n---\n\n"
+                "## Handwriting transcription\n\n"
+                "### Page 1\n\nSaved handwriting transcription.\n\n"
+                "## Original pages\n",
+                encoding="utf-8",
+            )
+            (output / ".transcription-state.json").write_text(
+                json.dumps(
+                    {
+                        "reMarkable/Work/1. Introduction.pdf": {
+                            "input_hash": previous_input.hexdigest(),
+                            "model": "test-model",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with (
+                patch(
+                    "scripts.transcribe_pdfs._render_pdf_pages",
+                    return_value=[root / "page.jpg"],
+                ),
+                patch("scripts.transcribe_pdfs.GeminiTranscriber") as transcriber,
+            ):
+                processed = transcribe_pdf_sources(
+                    google_drive,
+                    remarkable,
+                    remarks,
+                    output,
+                    "",
+                    "test-model",
+                    include_google_drive=False,
+                )
+
+            note_path = output / "reMarkable" / "Work" / "1. Introduction.md"
+            note = note_path.read_text(encoding="utf-8")
+
+        self.assertEqual(processed, 1)
+        self.assertLess(note.index("[!WARNING]"), note.index("# 1. Introduction"))
+        self.assertIn(
+            "## Introduction\n\nFirst clear paragraph.\n\nSecond clear paragraph.",
+            note,
+        )
+        self.assertIn("Saved handwriting transcription.", note)
+        self.assertNotIn("Flattened paragraphs from the source", note)
+        self.assertNotIn("#### Typed text", note)
+        transcriber.assert_not_called()
+
     def test_skip_remarkable_leaves_that_source_unprocessed(self):
         """Allow Google Drive updates without losing temporary Remarks metadata."""
         with tempfile.TemporaryDirectory() as temporary:
@@ -601,12 +826,17 @@ class TranscriptionFormattingTests(unittest.TestCase):
             current_hash.update(b"")
             current_hash.update(b"{}")
             current_hash.update(b"{}")
+            current_note_hash = hashlib.sha256()
+            current_note_hash.update(current_hash.hexdigest().encode("utf-8"))
+            current_note_hash.update(b"")
+            current_note_hash.update(str(MARKDOWN_FORMAT_VERSION).encode("ascii"))
             state_path = output / ".transcription-state.json"
             state_path.write_text(
                 json.dumps(
                     {
                         "Google Drive/Current.pdf": {
                             "input_hash": current_hash.hexdigest(),
+                            "note_hash": current_note_hash.hexdigest(),
                             "model": "test-model",
                         },
                         "Google Drive/current.pdf": {

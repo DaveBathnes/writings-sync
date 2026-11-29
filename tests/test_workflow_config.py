@@ -31,6 +31,8 @@ class WorkflowConfigurationTests(unittest.TestCase):
         self.assertIn("scripts/run_pipeline.py transcribe", workflow)
         self.assertIn("scripts/run_pipeline.py publish", workflow)
         self.assertNotIn("scripts/run_pipeline.py process", workflow)
+        self.assertNotIn("REMARKABLE_TOKEN_JSON", workflow)
+        self.assertNotIn("setup-node", workflow)
         self.assertIn("REMARKABLE_DEVICE_MAP", workflow)
         self.assertIn("REMARKABLE_DEFAULT_DEVICE", workflow)
         self.assertIn(
