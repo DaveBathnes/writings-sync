@@ -13,13 +13,19 @@ import tempfile
 from pathlib import Path
 from typing import Mapping
 
+if __package__:
+    from .prepare_remarkable import split_remarkable_documents
+else:
+    from prepare_remarkable import split_remarkable_documents
+
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 RMAPI_REPOSITORY = "https://github.com/ddvk/rmapi.git"
 RMAPI_REVISION = "aa60dac8a8dbb1b4eb6a25f2caf2f3daea573373"
 REMARKS_REPOSITORY = "https://github.com/Scrybbling-together/remarks.git"
-# Later revisions use rm-lines-sys wheels requiring GLIBC 2.43; this image has 2.42.
-REMARKS_REVISION = "35c477eca23e0b22646778a7fbaccaa954fa5677"
+REMARKS_REVISION = "2b0caff897bb0d6dda57f6dc1b0e2fb08f73f051"
+# The upstream flake lock pins GLIBC 2.42, but current rm-lines-sys needs 2.43+.
+REMARKS_NIXPKGS_REVISION = "78cc855faf4382e44b781c23bf9f456b924ef0e2"
 REMARKABLE_PLUGIN_REPOSITORY = (
     "https://github.com/TimDommett/Remarkable-Sync---Obsidian-Plugin.git"
 )
@@ -347,6 +353,13 @@ def _render_remarks(input_directory: Path, output_directory: Path) -> None:
             "downloaded .rmdoc archives contain their document metadata."
         )
 
+    document_input_root = Path(
+        tempfile.mkdtemp(prefix="remarks-documents-", dir=_runner_temp())
+    )
+    document_directories = split_remarkable_documents(
+        input_directory, document_input_root
+    )
+
     remarks_source = _runner_temp() / "remarks-source"
     if remarks_source.exists():
         shutil.rmtree(remarks_source)
@@ -362,7 +375,17 @@ def _render_remarks(input_directory: Path, output_directory: Path) -> None:
     _run(
         ["git", "-C", str(remarks_source), "checkout", REMARKS_REVISION]
     )
-    _run(["nix", "build", ".#dockerBin"], cwd=remarks_source)
+    _run(
+        [
+            "nix",
+            "build",
+            "--override-input",
+            "nixpkgs",
+            f"github:NixOS/nixpkgs/{REMARKS_NIXPKGS_REVISION}",
+            ".#dockerBin",
+        ],
+        cwd=remarks_source,
+    )
     load_result = _run(
         ["docker", "load", "--input", str(remarks_source / "result")],
         capture_output=True,
@@ -379,20 +402,21 @@ def _render_remarks(input_directory: Path, output_directory: Path) -> None:
     if image is None:
         raise RuntimeError("Docker did not report loading the expected Remarks image.")
     print(f"Loaded Remarks Docker image {image}.")
-    _run(
-        [
-            "docker",
-            "run",
-            "--rm",
-            "--volume",
-            f"{input_directory}:/in",
-            "--volume",
-            f"{output_directory}:/out",
-            image,
-            "/in",
-            "/out",
-        ]
-    )
+    for document_directory in document_directories:
+        _run(
+            [
+                "docker",
+                "run",
+                "--rm",
+                "--volume",
+                f"{document_directory}:/in",
+                "--volume",
+                f"{output_directory}:/out",
+                image,
+                "/in",
+                "/out",
+            ]
+        )
 
 
 def process_and_publish() -> None:

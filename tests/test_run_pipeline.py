@@ -9,6 +9,7 @@ from unittest.mock import patch
 from scripts.run_pipeline import (
     RMAPI_REVISION,
     REMARKS_REVISION,
+    REMARKS_NIXPKGS_REVISION,
     WorkflowConfigurationError,
     _prepare_rmapi,
     _render_remarks,
@@ -21,11 +22,11 @@ from scripts.run_pipeline import (
 class PipelineConfigurationTests(unittest.TestCase):
     """Check valid source/output combinations and reject incomplete settings."""
 
-    def test_remarks_revision_uses_glibc_compatible_dependencies(self):
-        """Keep the renderer on the last revision with GLIBC-compatible wheels."""
+    def test_remarks_revision_uses_the_latest_upstream_commit(self):
+        """Pin the latest reviewed Remarks commit with current-format support."""
         self.assertEqual(
             REMARKS_REVISION,
-            "35c477eca23e0b22646778a7fbaccaa954fa5677",
+            "2b0caff897bb0d6dda57f6dc1b0e2fb08f73f051",
         )
 
     def test_remarks_runs_the_image_tag_reported_by_docker_load(self):
@@ -66,9 +67,79 @@ class PipelineConfigurationTests(unittest.TestCase):
                 for call in run_command.call_args_list
                 if call.args[0][:2] == ["docker", "load"]
             )
+            nix_build = next(
+                call
+                for call in run_command.call_args_list
+                if call.args[0][:2] == ["nix", "build"]
+            )
             self.assertEqual(docker_run[-3], loaded_image)
             self.assertTrue(docker_load.kwargs["capture_output"])
             self.assertTrue(docker_load.kwargs["text"])
+            self.assertEqual(
+                nix_build.args[0],
+                [
+                    "nix",
+                    "build",
+                    "--override-input",
+                    "nixpkgs",
+                    f"github:NixOS/nixpkgs/{REMARKS_NIXPKGS_REVISION}",
+                    ".#dockerBin",
+                ],
+            )
+
+    def test_remarks_runs_each_document_with_an_isolated_input_root(self):
+        """Prevent Remarks from indexing one document against another's pages."""
+        with tempfile.TemporaryDirectory() as temporary:
+            runner_temp = Path(temporary)
+            input_directory = runner_temp / "remarks-input"
+            input_directory.mkdir()
+            for document_id in ("first", "second"):
+                (input_directory / f"{document_id}.metadata").write_text(
+                    "{}", encoding="utf-8"
+                )
+                (input_directory / f"{document_id}.content").write_text(
+                    "{}", encoding="utf-8"
+                )
+                page_directory = input_directory / document_id
+                page_directory.mkdir()
+                (page_directory / "page.rm").write_text(
+                    "page data", encoding="utf-8"
+                )
+            output_directory = runner_temp / "remarks-output"
+
+            def run(command, **kwargs):
+                if command[:2] == ["docker", "load"]:
+                    return subprocess.CompletedProcess(
+                        command,
+                        0,
+                        stdout="Loaded image: remarks-bin:current\n",
+                        stderr="",
+                    )
+                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+            with (
+                patch("scripts.run_pipeline._runner_temp", return_value=runner_temp),
+                patch("scripts.run_pipeline._run_script"),
+                patch("scripts.run_pipeline._run", side_effect=run) as run_command,
+            ):
+                _render_remarks(input_directory, output_directory)
+
+            docker_runs = [
+                call.args[0]
+                for call in run_command.call_args_list
+                if call.args[0][:2] == ["docker", "run"]
+            ]
+            self.assertEqual(len(docker_runs), 2)
+            isolated_document_ids = set()
+            for command in docker_runs:
+                input_mount = command[command.index("--volume") + 1].removesuffix(":/in")
+                document_input = Path(input_mount)
+                metadata_files = list(document_input.glob("*.metadata"))
+                self.assertEqual(len(metadata_files), 1)
+                document_id = metadata_files[0].stem
+                self.assertTrue((document_input / document_id / "page.rm").is_file())
+                isolated_document_ids.add(document_id)
+            self.assertEqual(isolated_document_ids, {"first", "second"})
 
     def test_remarks_rejects_input_without_root_level_metadata(self):
         """Fail before building Remarks if prepared files are not Xochitl-like."""

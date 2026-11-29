@@ -5,7 +5,10 @@ import unittest
 import zipfile
 from pathlib import Path
 
-from scripts.prepare_remarkable import prepare_remarkable
+from scripts.prepare_remarkable import (
+    prepare_remarkable,
+    split_remarkable_documents,
+)
 
 
 class PrepareRemarkableTests(unittest.TestCase):
@@ -46,6 +49,55 @@ class PrepareRemarkableTests(unittest.TestCase):
             self.assertEqual(prepare_remarkable(source, destination), 2)
             self.assertTrue((destination / "note.metadata").exists())
             self.assertTrue((destination / "note.content").exists())
+
+    def test_splits_documents_with_only_their_own_page_files(self):
+        """Give each Remarks invocation one matching metadata and page namespace."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "prepared"
+            source.mkdir()
+            for document_id in ("first", "second"):
+                (source / f"{document_id}.metadata").write_text(
+                    "{}", encoding="utf-8"
+                )
+                (source / f"{document_id}.content").write_text(
+                    "{}", encoding="utf-8"
+                )
+                page_directory = source / document_id
+                page_directory.mkdir()
+                (page_directory / "page.rm").write_text(
+                    "page data", encoding="utf-8"
+                )
+
+            document_directories = split_remarkable_documents(
+                source, root / "isolated-documents"
+            )
+
+            self.assertEqual(len(document_directories), 2)
+            for document_directory in document_directories:
+                metadata_files = list(document_directory.glob("*.metadata"))
+                self.assertEqual(len(metadata_files), 1)
+                document_id = metadata_files[0].stem
+                self.assertTrue(
+                    (document_directory / f"{document_id}.content").is_file()
+                )
+                self.assertTrue(
+                    (document_directory / document_id / "page.rm").is_file()
+                )
+                other_id = "second" if document_id == "first" else "first"
+                self.assertFalse((document_directory / f"{other_id}.metadata").exists())
+                self.assertFalse((document_directory / other_id).exists())
+
+    def test_rejects_invalid_document_ids_before_creating_staging_paths(self):
+        """Do not let malformed metadata names escape the staging directory."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "prepared"
+            source.mkdir()
+            (source / "..metadata").touch()
+
+            with self.assertRaisesRegex(RuntimeError, "Invalid reMarkable document ID"):
+                split_remarkable_documents(source, root / "isolated-documents")
 
 
 if __name__ == "__main__":

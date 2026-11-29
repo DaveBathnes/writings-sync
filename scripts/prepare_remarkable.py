@@ -75,6 +75,46 @@ def prepare_remarkable(source_dir: Path, destination: Path) -> int:
     return count
 
 
+def split_remarkable_documents(source_dir: Path, destination_root: Path) -> list[Path]:
+    """Copy each document into an isolated Xochitl root for Remarks processing."""
+    if not source_dir.is_dir():
+        raise FileNotFoundError(f"Prepared reMarkable directory does not exist: {source_dir}")
+
+    metadata_files = sorted(source_dir.glob("*.metadata"))
+    if not metadata_files:
+        raise RuntimeError(f"No root-level reMarkable metadata found in {source_dir}")
+
+    destination_root.mkdir(parents=True, exist_ok=True)
+    if any(destination_root.iterdir()):
+        raise FileExistsError(f"Document staging directory is not empty: {destination_root}")
+
+    document_directories = []
+    for metadata_file in metadata_files:
+        document_id = metadata_file.name.removesuffix(".metadata")
+        if (
+            document_id in {"", ".", ".."}
+            or "/" in document_id
+            or "\\" in document_id
+        ):
+            raise RuntimeError(f"Invalid reMarkable document ID: {metadata_file.name}")
+        document_directory = destination_root / document_id
+        document_directory.mkdir()
+
+        for source_file in sorted(source_dir.iterdir()):
+            if source_file.is_file() and source_file.name.startswith(
+                f"{document_id}."
+            ):
+                shutil.copy2(source_file, document_directory / source_file.name)
+
+        page_directory = source_dir / document_id
+        if page_directory.is_dir():
+            shutil.copytree(page_directory, document_directory / document_id)
+
+        document_directories.append(document_directory)
+
+    return document_directories
+
+
 def main() -> None:
     """Parse command-line paths and prepare the reMarkable source files."""
     parser = argparse.ArgumentParser()
