@@ -350,6 +350,37 @@ class ConfigureSecretsTests(unittest.TestCase):
         self.assertIn("password only on Google's page", guidance)
         self.assertIn("never asks for or sees it", guidance)
 
+    @patch("scripts.configure_secrets.subprocess.run")
+    @patch("scripts.configure_secrets.shutil.which", return_value="rclone")
+    def test_google_drive_oauth_adds_remote_to_temporary_copy_of_existing_config(
+        self, _which, run
+    ):
+        """Keep an existing config untouched while adding a uniquely named OAuth remote."""
+        initial_config = "[onedrive]\ntype = onedrive\ntoken = keep-this\n"
+        generated_config = (
+            initial_config
+            + "\n[writings-sync-output-2]\ntype = drive\ntoken = oauth-token\n"
+        )
+        config_paths = []
+
+        def create_remote(command, check):
+            self.assertTrue(check)
+            config_path = Path(command[command.index("--config") + 1])
+            config_paths.append(config_path)
+            self.assertEqual(config_path.read_text(encoding="utf-8"), initial_config)
+            config_path.write_text(generated_config, encoding="utf-8")
+
+        run.side_effect = create_remote
+
+        result = _google_drive_oauth_configuration(
+            initial_config, "writings-sync-output-2"
+        )
+
+        self.assertEqual(result, generated_config)
+        self.assertTrue(config_paths[0].parent.name.startswith("writings-sync-rclone-"))
+        self.assertFalse(config_paths[0].exists())
+        self.assertEqual(run.call_args.args[0][5], "writings-sync-output-2")
+
     @patch("builtins.input", return_value="Writings/Notes")
     def test_google_drive_output_destination_uses_a_plain_folder_path(self, _input):
         """Ask for a simple folder path rather than an rclone remote address."""
@@ -405,6 +436,71 @@ class ConfigureSecretsTests(unittest.TestCase):
         )
         rclone_configuration.assert_not_called()
 
+    @patch("scripts.configure_secrets._rclone_config_for_remotes")
+    @patch(
+        "scripts.configure_secrets._ask_rclone_destination",
+        return_value="onedrive:Documents/Writings",
+    )
+    @patch(
+        "scripts.configure_secrets._ask_google_drive_output_destination",
+        return_value="writings-sync-output:Writings",
+    )
+    @patch("scripts.configure_secrets._rclone_configuration")
+    @patch(
+        "scripts.configure_secrets._google_drive_oauth_configuration",
+        return_value="[writings-sync-output]\ntype = drive\ntoken = oauth-token\n",
+    )
+    @patch("scripts.configure_secrets._yes_no", return_value=True)
+    @patch(
+        "scripts.configure_secrets._select_options",
+        return_value={"Google Drive", "OneDrive"},
+    )
+    def test_mixed_output_setup_offers_oauth_and_keeps_onedrive_remote(
+        self,
+        _select,
+        _yes_no,
+        oauth_configuration,
+        rclone_configuration,
+        ask_google_destination,
+        ask_onedrive_destination,
+        config_for_remotes,
+    ):
+        """Allow guided Google OAuth without dropping a selected OneDrive remote."""
+        config_content = (
+            "[writings-sync-output]\ntype = drive\ntoken = oauth-token\n"
+            "\n[onedrive]\ntype = onedrive\ntoken = onedrive-token\n"
+        )
+        rclone_configuration.return_value = (
+            {"writings-sync-output:", "onedrive:"},
+            config_content,
+        )
+        config_for_remotes.return_value = config_content
+        secrets = {}
+
+        _configure_outputs(secrets, no_browser=False)
+
+        oauth_configuration.assert_called_once_with()
+        rclone_configuration.assert_called_once_with(
+            initial_config_content=(
+                "[writings-sync-output]\ntype = drive\ntoken = oauth-token\n"
+            )
+        )
+        ask_google_destination.assert_called_once_with()
+        ask_onedrive_destination.assert_called_once_with(
+            "OneDrive output", {"writings-sync-output:", "onedrive:"}
+        )
+        config_for_remotes.assert_called_once_with(
+            config_content, {"writings-sync-output", "onedrive"}
+        )
+        self.assertEqual(
+            secrets,
+            {
+                "OUTPUT_GOOGLE_DRIVE_REMOTE": "writings-sync-output:Writings",
+                "OUTPUT_ONEDRIVE_REMOTE": "onedrive:Documents/Writings",
+                "RCLONE_CONFIG_CONTENT": config_content,
+            },
+        )
+
     @patch("scripts.configure_secrets._google_drive_oauth_configuration")
     @patch(
         "scripts.configure_secrets._select_options",
@@ -445,6 +541,34 @@ class ConfigureSecretsTests(unittest.TestCase):
         )
         run.assert_not_called()
         user_input.assert_not_called()
+
+    @patch("builtins.input", return_value="")
+    @patch("scripts.configure_secrets._run_captured")
+    @patch("scripts.configure_secrets.subprocess.run")
+    @patch("scripts.configure_secrets.shutil.which", return_value="rclone")
+    def test_rclone_additional_remote_uses_temporary_oauth_seed_config(
+        self, _which, run, run_captured, user_input
+    ):
+        """Add an additional remote without modifying the supplied OAuth config text."""
+        initial_config = "[writings-sync-output]\ntype = drive\ntoken = oauth-token\n"
+        combined_config = initial_config + "\n[onedrive]\ntype = onedrive\n"
+
+        def add_remote(command, check):
+            self.assertTrue(check)
+            config_path = Path(command[command.index("--config") + 1])
+            self.assertEqual(config_path.read_text(encoding="utf-8"), initial_config)
+            config_path.write_text(combined_config, encoding="utf-8")
+
+        run.side_effect = add_remote
+        run_captured.return_value = "writings-sync-output:\nonedrive:\n"
+
+        remotes, content = _rclone_configuration(initial_config_content=initial_config)
+
+        self.assertEqual(remotes, {"writings-sync-output:", "onedrive:"})
+        self.assertEqual(content, combined_config)
+        self.assertEqual(run.call_args.args[0][3], "config")
+        self.assertEqual(run_captured.call_args.args[0][-1], "listremotes")
+        user_input.assert_called_once()
 
     @patch("scripts.configure_secrets.run_setup")
     def test_main_passes_rclone_config_path(self, run_setup):
