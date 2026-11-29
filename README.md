@@ -33,7 +33,7 @@ The source is a Drive folder containing PDFs. Create a Google Cloud project, ena
 
 ### reMarkable Cloud
 
-Install [`rmapi`](https://github.com/ddvk/rmapi) and follow the wizard's sign-in steps. It will ask for the local rmapi credentials. For the preferred PDF renderer, you can also provide the `token.json` file from the [Remarkable Sync Obsidian plugin](https://github.com/TimDommett/Remarkable-Sync---Obsidian-Plugin). Without it, the open-source [Remarks](https://github.com/Scrybbling-together/remarks) renderer is used. Remarks also extracts typed text, tags, and highlights.
+No local `rmapi` installation or Go build is needed. The setup wizard opens the reMarkable sign-in page and exchanges your one-time device code for a device token. Each workflow run uses it to obtain a fresh, short-lived session token, so you don't need to supply or refresh one yourself; the workflow builds `rmapi` on its runner. For the preferred PDF renderer, you can also provide the `token.json` file from the [Remarkable Sync Obsidian plugin](https://github.com/TimDommett/Remarkable-Sync---Obsidian-Plugin). Without it, the open-source [Remarks](https://github.com/Scrybbling-together/remarks) renderer is used. Remarks also extracts typed text, tags, and highlights.
 
 ## Where results go
 

@@ -151,18 +151,30 @@ def _prepare_rmapi() -> tuple[Path, Path]:
     config_file = runner_temp / ".rmapi"
     config_content = os.environ.get("RMAPI_CONFIG_YAML", "")
     if config_content.strip():
-        config_file.write_text(config_content.rstrip() + "\n", encoding="utf-8")
+        import yaml
+
+        try:
+            config = yaml.safe_load(config_content)
+        except yaml.YAMLError as error:
+            raise WorkflowConfigurationError(
+                "RMAPI_CONFIG_YAML must contain valid YAML."
+            ) from error
+        if not isinstance(config, dict):
+            raise WorkflowConfigurationError("RMAPI_CONFIG_YAML must be a YAML mapping.")
+        config.pop("usertoken", None)
+        device_token = os.environ.get("RMAPI_DEVICE_TOKEN", "").strip()
+        if device_token:
+            config["devicetoken"] = device_token
+        config_file.write_text(
+            yaml.safe_dump(config, sort_keys=False), encoding="utf-8"
+        )
     else:
         device_token = os.environ.get("RMAPI_DEVICE_TOKEN", "")
         if not device_token.strip():
             raise WorkflowConfigurationError(
                 "Missing rmapi credentials; provide RMAPI_CONFIG_YAML or RMAPI_DEVICE_TOKEN."
             )
-        user_token = os.environ.get("RMAPI_USER_TOKEN", "")
-        config_file.write_text(
-            f"devicetoken: {device_token}\nusertoken: {user_token}\n",
-            encoding="utf-8",
-        )
+        config_file.write_text(f"devicetoken: {device_token}\n", encoding="utf-8")
     config_file.chmod(stat.S_IRUSR | stat.S_IWUSR)
     return executable, config_file
 

@@ -1,14 +1,20 @@
 """Tests for the interactive Actions-secret setup helper."""
 
+import json
 import subprocess
+import sys
 import unittest
+import uuid
 from unittest.mock import patch
 
 from scripts.configure_secrets import (
     MANAGED_SECRETS,
     SetupError,
     _ask_rclone_destination,
+    _configure_remarkable,
+    _ensure_github_cli,
     _existing_github_secrets,
+    _register_remarkable_device,
     _rclone_config_for_remotes,
     apply_secrets,
 )
@@ -16,6 +22,83 @@ from scripts.configure_secrets import (
 
 class ConfigureSecretsTests(unittest.TestCase):
     """Ensure the wizard passes credential values safely and scopes cleanup."""
+
+    @patch("scripts.configure_secrets.urllib.request.urlopen")
+    @patch(
+        "scripts.configure_secrets.uuid.uuid4",
+        return_value=uuid.UUID("12345678-1234-5678-1234-567812345678"),
+    )
+    def test_remarkable_code_is_exchanged_for_a_device_token(self, _uuid, urlopen):
+        """Register a device directly without requiring a local rmapi installation."""
+        response = urlopen.return_value.__enter__.return_value
+        response.read.return_value = b"device-token"
+
+        token = _register_remarkable_device("one-time-code")
+
+        self.assertEqual(token, "device-token")
+        request = urlopen.call_args.args[0]
+        self.assertEqual(
+            request.full_url,
+            "https://webapp-prod.cloud.remarkable.engineering/token/json/2/device/new",
+        )
+        self.assertEqual(
+            json.loads(request.data.decode("utf-8")),
+            {
+                "code": "one-time-code",
+                "deviceDesc": {
+                    "win32": "desktop-windows",
+                    "darwin": "desktop-macos",
+                }.get(sys.platform, "desktop-linux"),
+                "deviceID": "12345678-1234-5678-1234-567812345678",
+            },
+        )
+
+    @patch("scripts.configure_secrets._open_page")
+    @patch(
+        "scripts.configure_secrets._register_remarkable_device",
+        return_value="device-token",
+    )
+    @patch(
+        "scripts.configure_secrets._required_hidden_value",
+        return_value="one-time-code",
+    )
+    @patch("scripts.configure_secrets._yes_no", return_value=False)
+    def test_remarkable_setup_does_not_require_local_rmapi(
+        self, _yes_no, hidden_value, register, _open_page
+    ):
+        """Use the one-time code flow instead of running a local rmapi binary."""
+        secrets = {}
+
+        _configure_remarkable(secrets, no_browser=True)
+
+        self.assertEqual(secrets, {"RMAPI_DEVICE_TOKEN": "device-token"})
+        hidden_value.assert_called_once_with("reMarkable one-time device code")
+        register.assert_called_once_with("one-time-code")
+        _open_page.assert_called_once_with(
+            "Get a reMarkable one-time device code",
+            "https://my.remarkable.com/device/browser/connect",
+            True,
+        )
+
+    @patch("scripts.configure_secrets.subprocess.run")
+    @patch("scripts.configure_secrets._refresh_windows_path")
+    @patch(
+        "scripts.configure_secrets.shutil.which",
+        side_effect=[None, r"C:\Program Files\GitHub CLI\gh.exe"],
+    )
+    def test_rechecks_github_cli_after_refreshing_path(self, which, refresh, run):
+        """Find GitHub CLI after refreshing a stale Windows process PATH."""
+        run.return_value = subprocess.CompletedProcess(args=[], returncode=0)
+
+        _ensure_github_cli()
+
+        refresh.assert_called_once_with()
+        self.assertEqual(which.call_count, 2)
+        run.assert_called_once_with(
+            ["gh", "auth", "status", "--hostname", "github.com"],
+            capture_output=True,
+            text=True,
+        )
 
     @patch("scripts.configure_secrets.subprocess.run")
     @patch("builtins.input", return_value="APPLY")

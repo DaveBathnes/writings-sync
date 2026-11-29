@@ -5,10 +5,14 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+import urllib.error
+import urllib.request
+import uuid
 import webbrowser
 from pathlib import Path
 from typing import Any
@@ -120,8 +124,41 @@ def _select_options(question: str, options: dict[str, str]) -> set[str]:
         print("Choose one or more valid options separated by commas.")
 
 
+def _refresh_windows_path() -> None:
+    """Add current machine and user PATH values to this process on Windows."""
+    if sys.platform != "win32":
+        return
+
+    import winreg
+
+    path_entries = os.environ.get("PATH", "").split(os.pathsep)
+    known_entries = {os.path.normcase(entry) for entry in path_entries if entry}
+    registry_paths = (
+        (
+            winreg.HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ),
+        (winreg.HKEY_CURRENT_USER, "Environment"),
+    )
+    for hive, subkey in registry_paths:
+        try:
+            with winreg.OpenKey(hive, subkey) as key:
+                registry_path, _ = winreg.QueryValueEx(key, "Path")
+        except OSError:
+            continue
+        for entry in os.path.expandvars(registry_path).split(os.pathsep):
+            entry = entry.strip().strip('"')
+            normalized = os.path.normcase(entry)
+            if entry and normalized not in known_entries:
+                path_entries.append(entry)
+                known_entries.add(normalized)
+    os.environ["PATH"] = os.pathsep.join(path_entries)
+
+
 def _ensure_github_cli() -> None:
     """Verify GitHub CLI access and use its browser-based login when needed."""
+    if not shutil.which("gh"):
+        _refresh_windows_path()
     if not shutil.which("gh"):
         raise SetupError(
             "Install GitHub CLI first (https://cli.github.com/), then run this script again."
@@ -238,29 +275,49 @@ def _configure_google_drive(secrets: dict[str, str], no_browser: bool) -> None:
         secrets["GOOGLE_DRIVE_OUTPUT_DIR"] = output_dir
 
 
+def _register_remarkable_device(code: str) -> str:
+    """Exchange a reMarkable one-time code for a device token."""
+    device_description = {
+        "win32": "desktop-windows",
+        "darwin": "desktop-macos",
+    }.get(sys.platform, "desktop-linux")
+    request = urllib.request.Request(
+        "https://webapp-prod.cloud.remarkable.engineering/token/json/2/device/new",
+        data=json.dumps(
+            {
+                "code": code,
+                "deviceDesc": device_description,
+                "deviceID": str(uuid.uuid4()),
+            }
+        ).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            device_token = response.read().decode("utf-8").strip()
+    except urllib.error.HTTPError as error:
+        raise SetupError(
+            "reMarkable rejected the one-time code "
+            f"(HTTP {error.code}); generate a fresh code and try again."
+        ) from error
+    except (urllib.error.URLError, TimeoutError, UnicodeError) as error:
+        raise SetupError("Could not obtain a reMarkable device token.") from error
+    if not device_token:
+        raise SetupError("reMarkable returned an empty device token.")
+    return device_token
+
+
 def _configure_remarkable(secrets: dict[str, str], no_browser: bool) -> None:
-    """Guide rmapi authentication and optionally collect the preferred renderer token."""
-    _open_page("rmapi authentication instructions", "https://github.com/ddvk/rmapi", no_browser)
+    """Collect reMarkable authentication and the optional preferred renderer token."""
     _open_page(
         "Get a reMarkable one-time device code",
-        "https://my.remarkable.com/device/desktop/connect",
+        "https://my.remarkable.com/device/browser/connect",
         no_browser,
     )
-    if shutil.which("rmapi"):
-        print(
-            "rmapi will open its local cloud shell. If asked, enter the one-time code from the "
-            "browser page; when the shell is ready, type exit to return here."
-        )
-        subprocess.run(["rmapi"], check=True)
-    else:
-        print(
-            "Install rmapi using the project instructions, run `rmapi` once, enter the one-time "
-            "code, and type `exit` after the cloud shell opens. Its config is usually `.rmapi` "
-            "in your home folder."
-        )
-        input("After rmapi has authenticated and saved its config, press Enter to continue.")
-    print("Choose the rmapi config file (the default is `.rmapi` in your home folder).")
-    secrets["RMAPI_CONFIG_YAML"] = _read_secret_file("the local rmapi config file")
+    print("The one-time code is exchanged securely and is not saved in this checkout.")
+    device_code = _required_hidden_value("reMarkable one-time device code")
+    secrets["RMAPI_DEVICE_TOKEN"] = _register_remarkable_device(device_code)
     if _yes_no(
         "Configure the plugin token for its preferred-quality PDF renderer?",
         default=False,

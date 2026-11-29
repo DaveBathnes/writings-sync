@@ -55,6 +55,53 @@ class PipelineConfigurationTests(unittest.TestCase):
             self.assertEqual(executable, runner_temp / "rmapi")
             self.assertEqual(config_file.read_text(encoding="utf-8"), "config: value\n")
 
+    def test_rmapi_does_not_reuse_a_short_lived_user_token(self):
+        """Let each fresh runner obtain a new user token from the device token."""
+        with tempfile.TemporaryDirectory() as temporary:
+            runner_temp = Path(temporary)
+            with (
+                patch("scripts.run_pipeline._runner_temp", return_value=runner_temp),
+                patch("scripts.run_pipeline._run"),
+                patch.dict(
+                    "os.environ",
+                    {
+                        "RMAPI_DEVICE_TOKEN": "persistent-device-token",
+                        "RMAPI_USER_TOKEN": "expired-session-token",
+                    },
+                    clear=True,
+                ),
+            ):
+                _executable, config_file = _prepare_rmapi()
+
+            self.assertEqual(
+                config_file.read_text(encoding="utf-8"),
+                "devicetoken: persistent-device-token\n",
+            )
+
+    def test_rmapi_config_drops_a_cached_short_lived_user_token(self):
+        """Renew session credentials even when an existing config contains one."""
+        with tempfile.TemporaryDirectory() as temporary:
+            runner_temp = Path(temporary)
+            with (
+                patch("scripts.run_pipeline._runner_temp", return_value=runner_temp),
+                patch("scripts.run_pipeline._run"),
+                patch.dict(
+                    "os.environ",
+                    {
+                        "RMAPI_CONFIG_YAML": (
+                            "devicetoken: persistent-device-token\n"
+                            "usertoken: expired-session-token\n"
+                        )
+                    },
+                    clear=True,
+                ),
+            ):
+                _executable, config_file = _prepare_rmapi()
+
+            config = config_file.read_text(encoding="utf-8")
+            self.assertEqual(config, "devicetoken: persistent-device-token\n")
+            self.assertNotIn("expired-session-token", config)
+
     def test_google_drive_and_rclone_output_enable_expected_phases(self):
         """Recognize a Drive source and cloud output without enabling reMarkable work."""
         flags = validate_configuration(
