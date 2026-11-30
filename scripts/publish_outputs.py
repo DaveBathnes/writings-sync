@@ -318,6 +318,7 @@ def _publish_github_outputs(
                     "-C",
                     str(repository_path),
                     "commit",
+                    "--quiet",
                     "-m",
                     "Update writings archive",
                 ],

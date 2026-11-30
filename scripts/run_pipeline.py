@@ -149,9 +149,12 @@ def _write_github_environment(values: Mapping[str, bool]) -> None:
 
 
 def _has_untranscribed_pdfs(
-    source_name: str, source_dir: Path, state: Mapping[str, object]
+    source_name: str,
+    source_dir: Path,
+    state: Mapping[str, object],
+    target_model: str | None = None,
 ) -> bool:
-    """Return True if any non-remarks PDF in source_dir lacks a completed transcription."""
+    """Return True if any PDF lacks a completed transcription at target_model."""
     if not source_dir.is_dir():
         return False
     for pdf_path in source_dir.rglob("*"):
@@ -164,6 +167,8 @@ def _has_untranscribed_pdfs(
         cache_key = f"{source_name}/{pdf_path.relative_to(source_dir).as_posix()}"
         entry = state.get(cache_key)
         if not isinstance(entry, Mapping) or not entry.get("complete", True):
+            return True
+        if target_model and entry.get("model") != target_model:
             return True
     return False
 
@@ -354,6 +359,7 @@ def sync_sources() -> None:
         print("Publishing downloaded source snapshots before rendering/transcription.")
         _publish_checkpoint(*changed_directories)
 
+    target_model = environment.get("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL
     state = _load_transcription_state()
     pending_sources = _pending_sources(state)
     markdown_upgrade_needed = bool(state) and (
@@ -361,7 +367,13 @@ def sync_sources() -> None:
     )
     remarkable_changed = remarkable_changed or (
         remarkable_enabled
-        and ("reMarkable" in pending_sources or markdown_upgrade_needed)
+        and (
+            "reMarkable" in pending_sources
+            or markdown_upgrade_needed
+            or _has_untranscribed_pdfs(
+                "reMarkable", REPOSITORY_ROOT / "reMarkable", state, target_model
+            )
+        )
     )
     remarkable_changed = remarkable_changed or (
         remarkable_enabled and not _remarkable_render_is_current(state)
@@ -382,6 +394,7 @@ def sync_sources() -> None:
                 REPOSITORY_ROOT
                 / Path(environment.get("GOOGLE_DRIVE_OUTPUT_DIR") or "GoogleDrive"),
                 state,
+                target_model,
             )
         )
     )

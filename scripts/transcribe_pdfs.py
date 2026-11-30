@@ -54,7 +54,19 @@ else:
 PENDING_SOURCES_KEY = "_pending_sources"
 MARKDOWN_FORMAT_VERSION_KEY = "_markdown_format_version"
 MARKDOWN_FORMAT_VERSION = 3
-DEFAULT_GEMINI_MODEL = "gemini-4-carbon"
+GEMINI_MODEL_TIERS: tuple[str, ...] = (
+    "gemini-4-carbon",
+    "gemini-4-hydrogen",
+    "gemini-4-neon",
+)
+DEFAULT_GEMINI_MODEL = GEMINI_MODEL_TIERS[0]
+
+
+def model_fallback_chain(primary_model: str) -> list[str]:
+    """Return the ordered list of models to try, starting with primary_model."""
+    if primary_model in GEMINI_MODEL_TIERS:
+        return list(GEMINI_MODEL_TIERS[GEMINI_MODEL_TIERS.index(primary_model) :])
+    return [primary_model, *GEMINI_MODEL_TIERS]
 _safe_component = safe_component
 _safe_relative_path = safe_relative_path
 _write_json = write_json_atomic
@@ -754,119 +766,194 @@ def _collect_pending_pdfs_for_source(
     return queue
 
 
+def _error_status_code(error: Exception) -> int | None:
+    """Return an HTTP status code from an exception or its response if present."""
+    for candidate in (error, getattr(error, "response", None)):
+        if candidate is None:
+            continue
+        for attribute in ("status_code", "code"):
+            value = getattr(candidate, attribute, None)
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
 def _transcribe_pending_pdf(
     item: _PendingPdf,
     page_images: list[Path],
     cached_pages: dict[str, str],
-    transcriber: GeminiTranscriber | None,
+    transcribers: dict[str, GeminiTranscriber],
+    unavailable_models: set[str],
+    candidate_models: list[str],
     api_key: str,
-    model: str,
+    target_model: str,
     state: dict[str, Any],
     state_path: Path,
     active_sources: list[str],
     deferred_sources: set[str],
-) -> tuple[GeminiTranscriber | None, str]:
-    """Transcribe uncached pages in batches, returning (transcriber, status).
+) -> tuple[str, str]:
+    """Transcribe uncached pages across fallback model tiers.
 
-    Status is ``"ok"``, ``"deferred"`` (skip this PDF for now), or ``"abort"``
-    (server requested a long cooldown; stop the rest of the run).
+    Returns ``(used_model, status)`` where ``status`` is ``"ok"``,
+    ``"deferred"``, or ``"abort"``.
     """
-    uncached_pages = [
-        (page_number, image_path)
-        for page_number, image_path in enumerate(page_images, start=1)
-        if str(page_number) not in cached_pages
-    ]
-    if not uncached_pages:
-        return transcriber, "ok"
-
-    if transcriber is None:
-        transcriber = GeminiTranscriber(api_key, model)
-    batch_size = (
-        _gemini_pages_per_batch()
-        if isinstance(GeminiTranscriber, type)
-        and isinstance(transcriber, GeminiTranscriber)
-        else 1
-    )
     cache_key = f"{item.source}/{item.source_relative.as_posix()}"
-
-    for start in range(0, len(uncached_pages), batch_size):
-        chunk = uncached_pages[start : start + batch_size]
-        try:
-            prev_text = cached_pages.get(str(chunk[0][0] - 1), "")
-            prev_lines = [line for line in prev_text.splitlines() if line.strip()]
-            previous_context = "\n".join(prev_lines[-3:])
-            if len(chunk) > 1:
-                batch_results = transcriber.transcribe_pages(
-                    chunk,
-                    item.title,
-                    item.source,
-                    item.has_native_typed_text,
-                    previous_context,
-                )
-            else:
-                page_number, image_path = chunk[0]
-                kwargs: dict[str, Any] = {}
-                if item.has_native_typed_text:
-                    kwargs["has_native_typed_text"] = True
-                if (
-                    previous_context
-                    and isinstance(GeminiTranscriber, type)
-                    and isinstance(transcriber, GeminiTranscriber)
-                ):
-                    kwargs["previous_context"] = previous_context
-                batch_results = {
-                    page_number: transcriber.transcribe_page(
-                        image_path, page_number, item.title, item.source, **kwargs
-                    )
-                }
-        except Exception as error:
-            state[cache_key] = _partial_cache_entry(
-                item, model, cached_pages, complete=False
-            )
-            if not _is_transient_gemini_error(error):
-                write_json_atomic(state_path, state)
-                raise
-            pending = _pending_sources(state)
-            pending.add(item.source)
-            deferred_sources.add(item.source)
-            if getattr(error, "defer_remaining", False):
-                pending.update(active_sources)
-            _store_pending_sources(state, pending)
-            write_json_atomic(state_path, state)
-            page_label = (
-                f"pages {chunk[0][0]}-{chunk[-1][0]}"
-                if len(chunk) > 1
-                else f"page {chunk[0][0]}"
-            )
-            tag = obscure_name(cache_key)
-            append_private_log(
-                state_path.parent / ".sync.log",
-                f"[{tag}] Gemini unavailable for {cache_key} {page_label}: {error}",
-            )
-            print(
-                f"Gemini is temporarily unavailable for "
-                f"{item.source} [{tag}] {page_label}; "
-                "saved completed pages and will resume on a later run."
-            )
-            return transcriber, (
-                "abort" if getattr(error, "defer_remaining", False) else "deferred"
-            )
-
-        for page_number, _image_path in chunk:
-            cached_pages[str(page_number)] = batch_results[page_number]
-        state[cache_key] = _partial_cache_entry(
-            item, model, cached_pages, complete=False
+    same_pdf_pages = (
+        item.previous.get("page_input_hash") == item.page_input_hash
+        or (
+            "page_input_hash" not in item.previous
+            and item.previous.get("input_hash") == item.input_hash
         )
-        write_json_atomic(state_path, state)
+    )
 
-    return transcriber, "ok"
+    available = [m for m in candidate_models if m not in unavailable_models]
+    if not available:
+        available = [candidate_models[0]]
+
+    for model_index, active_model in enumerate(available):
+        model_pages: dict[str, str] = (
+            dict(cached_pages) if active_model == target_model else {}
+        )
+        if not model_pages and item.previous.get("model") == active_model and same_pdf_pages:
+            prev_pages = item.previous.get("pages", {})
+            if isinstance(prev_pages, dict):
+                model_pages = {
+                    str(page): text
+                    for page, text in prev_pages.items()
+                    if isinstance(text, str)
+                }
+
+        uncached_pages = [
+            (page_number, image_path)
+            for page_number, image_path in enumerate(page_images, start=1)
+            if str(page_number) not in model_pages
+        ]
+        if not uncached_pages:
+            cached_pages.clear()
+            cached_pages.update(model_pages)
+            return active_model, "ok"
+
+        transcriber = transcribers.get(active_model)
+        if transcriber is None:
+            transcriber = GeminiTranscriber(api_key, active_model)
+            transcribers[active_model] = transcriber
+
+        batch_size = (
+            _gemini_pages_per_batch()
+            if isinstance(GeminiTranscriber, type)
+            and isinstance(transcriber, GeminiTranscriber)
+            else 1
+        )
+
+        model_failed = False
+        for start in range(0, len(uncached_pages), batch_size):
+            chunk = uncached_pages[start : start + batch_size]
+            try:
+                prev_text = model_pages.get(str(chunk[0][0] - 1), "")
+                prev_lines = [line for line in prev_text.splitlines() if line.strip()]
+                previous_context = "\n".join(prev_lines[-3:])
+                if len(chunk) > 1:
+                    batch_results = transcriber.transcribe_pages(
+                        chunk,
+                        item.title,
+                        item.source,
+                        item.has_native_typed_text,
+                        previous_context,
+                    )
+                else:
+                    page_number, image_path = chunk[0]
+                    kwargs: dict[str, Any] = {}
+                    if item.has_native_typed_text:
+                        kwargs["has_native_typed_text"] = True
+                    if (
+                        previous_context
+                        and isinstance(GeminiTranscriber, type)
+                        and isinstance(transcriber, GeminiTranscriber)
+                    ):
+                        kwargs["previous_context"] = previous_context
+                    batch_results = {
+                        page_number: transcriber.transcribe_page(
+                            image_path, page_number, item.title, item.source, **kwargs
+                        )
+                    }
+            except Exception as error:
+                is_model_unavailable = _is_transient_gemini_error(error) or (
+                    _error_status_code(error) == 404
+                )
+                if active_model == target_model or not model_pages:
+                    state[cache_key] = _partial_cache_entry(
+                        item, active_model, model_pages, complete=False
+                    )
+                if not is_model_unavailable:
+                    write_json_atomic(state_path, state)
+                    raise
+
+                unavailable_models.add(active_model)
+                has_next_model = model_index + 1 < len(available)
+                page_label = (
+                    f"pages {chunk[0][0]}-{chunk[-1][0]}"
+                    if len(chunk) > 1
+                    else f"page {chunk[0][0]}"
+                )
+                tag = obscure_name(cache_key)
+                if has_next_model:
+                    next_model = available[model_index + 1]
+                    append_private_log(
+                        state_path.parent / ".sync.log",
+                        f"[{tag}] {active_model} unavailable for {cache_key} {page_label}: {error}; falling back to {next_model}",
+                    )
+                    print(
+                        f"Gemini model {active_model} unavailable for "
+                        f"{item.source} [{tag}] {page_label}: {error}; "
+                        f"trying fallback model {next_model}."
+                    )
+                    model_failed = True
+                    break
+
+                pending = _pending_sources(state)
+                pending.add(item.source)
+                deferred_sources.add(item.source)
+                if getattr(error, "defer_remaining", False):
+                    pending.update(active_sources)
+                _store_pending_sources(state, pending)
+                write_json_atomic(state_path, state)
+                append_private_log(
+                    state_path.parent / ".sync.log",
+                    f"[{tag}] Gemini unavailable for {cache_key} {page_label}: {error}",
+                )
+                print(
+                    f"Gemini is temporarily unavailable for "
+                    f"{item.source} [{tag}] {page_label}: {error} "
+                    "(saved completed pages and will resume on a later run)."
+                )
+                return active_model, (
+                    "abort" if getattr(error, "defer_remaining", False) else "deferred"
+                )
+
+            for page_number, _image_path in chunk:
+                model_pages[str(page_number)] = batch_results[page_number]
+            if active_model == target_model:
+                state[cache_key] = _partial_cache_entry(
+                    item, active_model, model_pages, complete=False
+                )
+                write_json_atomic(state_path, state)
+
+        if not model_failed:
+            cached_pages.clear()
+            cached_pages.update(model_pages)
+            return active_model, "ok"
+
+    return target_model, "deferred"
 
 
 def _write_completed_note(
     item: _PendingPdf,
     page_images: list[Path],
     cached_pages: dict[str, str],
-    model: str,
+    used_model: str,
+    target_model: str,
     state: dict[str, Any],
     state_path: Path,
 ) -> None:
@@ -892,17 +979,27 @@ def _write_completed_note(
     temporary_note.write_text(markdown, encoding="utf-8")
     os.replace(temporary_note, item.note_path)
     cache_key = f"{item.source}/{item.source_relative.as_posix()}"
-    state[cache_key] = _partial_cache_entry(item, model, cached_pages, complete=True)
+    state[cache_key] = _partial_cache_entry(item, used_model, cached_pages, complete=True)
     write_json_atomic(state_path, state)
     tag = obscure_name(cache_key)
-    append_private_log(
-        state_path.parent / ".sync.log",
-        f"[{tag}] Transcribed {cache_key} ({len(page_images)} page(s))",
-    )
-    print(
-        f"Transcribed {item.source} [{tag}] "
-        f"({len(page_images)} page(s))."
-    )
+    if used_model != target_model:
+        append_private_log(
+            state_path.parent / ".sync.log",
+            f"[{tag}] Transcribed {cache_key} ({len(page_images)} page(s)) with fallback {used_model}; queued upgrade to {target_model}",
+        )
+        print(
+            f"Transcribed {item.source} [{tag}] ({len(page_images)} page(s)) "
+            f"with fallback {used_model}; will upgrade to {target_model} later."
+        )
+    else:
+        append_private_log(
+            state_path.parent / ".sync.log",
+            f"[{tag}] Transcribed {cache_key} ({len(page_images)} page(s))",
+        )
+        print(
+            f"Transcribed {item.source} [{tag}] "
+            f"({len(page_images)} page(s))."
+        )
 
 
 def transcribe_pdf_sources(
@@ -914,9 +1011,18 @@ def transcribe_pdf_sources(
     model: str = DEFAULT_GEMINI_MODEL,
     include_remarkable: bool = True,
     include_google_drive: bool = True,
+    fallback_models: tuple[str, ...] | list[str] | None = None,
 ) -> int:
     """Transcribe changed PDFs from both sources and return the number of notes updated."""
-    transcriber: GeminiTranscriber | None = None
+    transcribers: dict[str, GeminiTranscriber] = {}
+    unavailable_models: set[str] = set()
+    if fallback_models is not None:
+        candidate_models = [model, *[m for m in fallback_models if m != model]]
+    elif isinstance(GeminiTranscriber, type):
+        candidate_models = model_fallback_chain(model)
+    else:
+        candidate_models = [model]
+
     state_path = output_dir / ".transcription-state.json"
     state = read_json_dict(state_path)
     processed = 0
@@ -973,11 +1079,13 @@ def transcribe_pdf_sources(
             if not cached_pages:
                 cached_pages = _load_prior_page_transcriptions(item.note_path)
 
-        transcriber, status = _transcribe_pending_pdf(
+        used_model, status = _transcribe_pending_pdf(
             item,
             page_images,
             cached_pages,
-            transcriber,
+            transcribers,
+            unavailable_models,
+            candidate_models,
             api_key,
             model,
             state,
@@ -991,8 +1099,10 @@ def transcribe_pdf_sources(
             continue
 
         _write_completed_note(
-            item, page_images, cached_pages, model, state, state_path
+            item, page_images, cached_pages, used_model, model, state, state_path
         )
+        if used_model != model:
+            deferred_sources.add(item.source)
         processed += 1
 
     pending = _pending_sources(state)

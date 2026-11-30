@@ -53,5 +53,6 @@ To override individual documents in a mixed-device account, find the document UU
 ## Gemini Pacing & Retry Policy
 
 - **Request pacing:** Defaults to `12` seconds between API calls (~5 RPM). Increase `GEMINI_MIN_REQUEST_INTERVAL_SECONDS` (e.g., `30` for ≤2 RPM) if your Google AI Studio tier has stricter per-minute limits.
-- **Bounded retries:** Transient errors (`408`, `429`, `5xx`, and network timeouts) retry up to **5 attempts** with exponential backoff (`10s`, `20s`, `40s`, `80s`), honoring longer server `Retry-After` / `RetryInfo` headers up to 300 seconds.
-- **Long cooldown deferral:** If Google requests a cooldown longer than 300 seconds (such as daily quota exhaustion), completed pages are saved immediately and remaining pages are deferred to the next scheduled workflow run.
+- **Bounded retries:** Transient errors (`408`, `429`, `5xx`, and network timeouts) retry up to **5 attempts** with exponential backoff (`10s`, `20s`, `40s`, `80s`), honoring longer server `Retry-After` / `RetryInfo` headers up to 120 seconds per attempt.
+- **Model-tier fallback & automatic upgrade:** When the primary model hits quota exhaustion, temporary outage, or unavailability, transcription automatically cycles through the quality-ordered tier (`gemini-4-carbon` → `gemini-4-hydrogen` → `gemini-4-neon`) and saves the fallback result. On subsequent runs, notes transcribed by a lower tier are automatically re-transcribed and upgraded to the target top-tier model once it is available again.
+- **Long cooldown deferral:** If all fallback tiers are exhausted or unavailable, completed pages are saved immediately and remaining pages are deferred to the next scheduled workflow run.

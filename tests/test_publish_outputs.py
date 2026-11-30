@@ -45,7 +45,8 @@ class OutputPublishingTests(unittest.TestCase):
             _copy(["rclone", "copy", "source", "remote"], {})
 
         self.assertIn("Transferred: 1 MiB / 1 MiB", output.getvalue())
-        self.assertIn("--progress", popen.call_args.args[0])
+        self.assertIn("--stats-one-line", popen.call_args.args[0])
+        self.assertNotIn("--progress", popen.call_args.args[0])
         self.assertFalse(popen.call_args.kwargs["stdout"] is None)
         run.assert_not_called()
 
@@ -91,7 +92,10 @@ class OutputPublishingTests(unittest.TestCase):
             all("--delete" not in command for command in commands)
         )
         self.assertTrue(
-            all("--progress" in command for command in commands)
+            all("--stats-one-line" in command for command in commands)
+        )
+        self.assertTrue(
+            all("--progress" not in command for command in commands)
         )
 
     def test_skips_output_directories_that_do_not_exist(self):

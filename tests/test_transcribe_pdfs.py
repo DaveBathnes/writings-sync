@@ -1400,6 +1400,81 @@ class TranscriptionFormattingTests(unittest.TestCase):
             self.assertIn("Google Drive/PrivateFolder/Sensitive Diary.pdf", private_log)
             self.assertIn("Transcribed", private_log)
 
+    def test_falls_back_through_model_tiers_and_upgrades_later_when_top_tier_recovers(self):
+        """Cycle to fallback model when top tier fails, then upgrade on a later run."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            google_drive = root / "GoogleDrive"
+            google_drive.mkdir()
+            (google_drive / "Note.pdf").write_bytes(b"pdf-bytes")
+            output = root / "Markdown"
+
+            carbon = Mock()
+            carbon.transcribe_page.side_effect = TransientGeminiError(
+                "quota", 429, defer_remaining=True
+            )
+            hydrogen = Mock()
+            hydrogen.transcribe_page.return_value = "Fallback transcription."
+
+            def fake_factory(_api_key, model_name):
+                return carbon if model_name == "gemini-4-carbon" else hydrogen
+
+            with (
+                patch(
+                    "scripts.transcribe_pdfs._render_pdf_pages",
+                    return_value=[root / "p1.jpg"],
+                ),
+                patch("scripts.transcribe_pdfs.GeminiTranscriber", side_effect=fake_factory),
+            ):
+                processed_1 = transcribe_pdf_sources(
+                    google_drive,
+                    root / "reMarkable",
+                    None,
+                    output,
+                    "api-key",
+                    "gemini-4-carbon",
+                    include_remarkable=False,
+                    fallback_models=("gemini-4-hydrogen",),
+                )
+
+            self.assertEqual(processed_1, 1)
+            note_path = output / "Google Drive" / "Note.md"
+            self.assertIn("Fallback transcription.", note_path.read_text(encoding="utf-8"))
+            state_1 = json.loads((output / ".transcription-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state_1["Google Drive/Note.pdf"]["model"], "gemini-4-hydrogen")
+            self.assertEqual(state_1["_pending_sources"], ["Google Drive"])
+
+            # Next run: top tier (gemini-4-carbon) is healthy again -> upgrades Note.md!
+            carbon_recovered = Mock()
+            carbon_recovered.transcribe_page.return_value = "Top-tier transcription."
+
+            def fake_factory_2(_api_key, model_name):
+                return carbon_recovered if model_name == "gemini-4-carbon" else hydrogen
+
+            with (
+                patch(
+                    "scripts.transcribe_pdfs._render_pdf_pages",
+                    return_value=[root / "p1.jpg"],
+                ),
+                patch("scripts.transcribe_pdfs.GeminiTranscriber", side_effect=fake_factory_2),
+            ):
+                processed_2 = transcribe_pdf_sources(
+                    google_drive,
+                    root / "reMarkable",
+                    None,
+                    output,
+                    "api-key",
+                    "gemini-4-carbon",
+                    include_remarkable=False,
+                    fallback_models=("gemini-4-hydrogen",),
+                )
+
+            self.assertEqual(processed_2, 1)
+            self.assertIn("Top-tier transcription.", note_path.read_text(encoding="utf-8"))
+            state_2 = json.loads((output / ".transcription-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state_2["Google Drive/Note.pdf"]["model"], "gemini-4-carbon")
+            self.assertNotIn("_pending_sources", state_2)
+
     def test_explicit_h1_header_overrides_filename_while_missing_header_uses_filename(self):
         """Use an explicit leading H1 as the document title, falling back to filename."""
         with tempfile.TemporaryDirectory() as temporary:

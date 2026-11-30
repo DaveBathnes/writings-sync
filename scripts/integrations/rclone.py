@@ -56,7 +56,7 @@ def create_environment(config_content: str) -> tuple[tempfile.TemporaryDirectory
 
 def _copy(command: list[str], environment: dict[str, str]) -> None:
     """Run an rclone copy and explain the Drive service-account quota failure."""
-    command = [*command, "--progress"]
+    command = [*command, "--stats=30s", "--stats-one-line"]
     output: list[str] = []
     with subprocess.Popen(
         command,
