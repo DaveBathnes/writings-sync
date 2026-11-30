@@ -56,11 +56,17 @@ def _format_typed_note(payload: dict) -> str:
     title = str(payload.get("title") or "Untitled")
     pages = payload.get("pages")
     body = format_typed_pages(pages)
+    extra = ""
+    if payload.get("created_time"):
+        extra += f"created: {payload['created_time']}\n"
+    if payload.get("modified_time"):
+        extra += f"source_modified: {payload['modified_time']}\n"
     return (
         "---\n"
         f"title: {json.dumps(title, ensure_ascii=False)}\n"
         "source: reMarkable\n"
         f"pages: {len(pages)}\n"
+        f"{extra}"
         "generated_by: writings-sync (edits may be overwritten)\n"
         "---\n\n"
         f"# {title}\n\n{body}\n"

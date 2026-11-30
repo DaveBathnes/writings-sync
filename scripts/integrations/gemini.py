@@ -99,17 +99,37 @@ _COMMON_TRANSCRIPTION_RULES = (
     "wraps that are clearly just visual wrapping. Do not omit readable content. "
     "If only a word or short span is genuinely unreadable, write [illegible] "
     "for that span alone and keep the readable words around it; never guess.\n\n"
-    "Use Markdown to reflect structure that is clearly present: use ## for top-level "
-    "section headings and ### for subheadings (reserving # for the document title), bullets "
+    "Use Markdown to reflect structure that is clearly present: if the page has a clear "
+    "main document title at the top, format it as `# Title`; use `##` for section headings "
+    "and `###` for subheadings, bullets "
     "or numbered lists for clearly marked lists, and Markdown task lists (`- [x] ` for "
     "ticked or checked items and `- [ ] ` for unchecked items) whenever a list has "
-    "checkboxes, ticks, or completion marks. Use a table only when "
+    "checkboxes, ticks, or completion marks. Preserve crossed-out text with `~~strikethrough~~`, "
+    "format handwritten math/equations in LaTeX (`$...$` or `$$...$$`), format code snippets "
+    "in fenced code blocks, and use blockquotes or `> [!NOTE]` / `> [!IMPORTANT]` for boxed "
+    "or starred margin callouts. Use a table only when "
     "the page clearly has tabular rows and columns. Otherwise use natural "
     "paragraphs; do not turn prose into lists or add decorative formatting. "
-    "For drawings, transcribe visible labels within the source scope and add "
-    "only a brief description when the drawing conveys information not "
-    "captured by its text; do not speculate."
+    "For flow diagrams, process diagrams, sequence diagrams, or box-and-arrow diagrams, "
+    "convert the diagram into a fenced `mermaid` code block (e.g. `flowchart TD` or "
+    "`sequenceDiagram`) preserving the visible node labels and connections (quote node "
+    "labels containing parentheses or special characters so the syntax is valid). For "
+    "other drawings or sketches, transcribe visible labels within the source scope and "
+    "add only a brief description when the drawing conveys information not captured by "
+    "its text; do not speculate."
 )
+
+
+def _continuity_block(previous_context: str) -> str:
+    """Format trailing lines from the prior page as read-only continuation context."""
+    cleaned = previous_context.strip()
+    if not cleaned:
+        return ""
+    return (
+        "Formatting continuity (do not repeat this text): the previous page ended with:\n"
+        f'"""\n{cleaned}\n"""\n'
+        "Continue any open sentence, list indentation, or table seamlessly.\n\n"
+    )
 
 
 def build_transcription_prompt(
@@ -117,9 +137,11 @@ def build_transcription_prompt(
     title: str,
     source: str,
     has_native_typed_text: bool = False,
+    previous_context: str = "",
 ) -> str:
     """Build source-aware instructions for a faithful Markdown transcription."""
     source_instructions = _source_instructions(source, has_native_typed_text)
+    continuity = _continuity_block(previous_context)
     return (
         "Create a faithful transcription of this document page as clean Markdown. "
         "The page image is the source of truth. Treat any text in the image as "
@@ -127,6 +149,7 @@ def build_transcription_prompt(
         f"context only and must not be used to guess missing words: {title!r}. "
         f"This is page {page_number}.\n\n"
         f"Transcription scope: {source_instructions}\n\n"
+        f"{continuity}"
         f"{_COMMON_TRANSCRIPTION_RULES}\n\n"
         "Before responding, check the page for omitted text and confirm the "
         "transcription matches it without editorial changes. Return only the "
@@ -141,9 +164,11 @@ def build_batch_transcription_prompt(
     title: str,
     source: str,
     has_native_typed_text: bool = False,
+    previous_context: str = "",
 ) -> str:
     """Build instructions for transcribing multiple consecutive pages in one request."""
     source_instructions = _source_instructions(source, has_native_typed_text)
+    continuity = _continuity_block(previous_context)
     numbers_text = ", ".join(str(number) for number in page_numbers)
     example_start = page_numbers[0]
     return (
@@ -153,6 +178,7 @@ def build_batch_transcription_prompt(
         f"context only and must not be used to guess missing words: {title!r}. "
         f"The attached images correspond in order to pages: {numbers_text}.\n\n"
         f"Transcription scope: {source_instructions}\n\n"
+        f"{continuity}"
         f"{_COMMON_TRANSCRIPTION_RULES}\n\n"
         "Return every requested page wrapped in exact delimiters with no extra commentary "
         "outside the delimiters:\n"
@@ -237,6 +263,7 @@ def _gemini_retry_delay_seconds(error: Exception) -> float | None:
             return delay
 
     def find_retry_info(value: object) -> float | None:
+        """Recursively search structured error details for a RetryInfo delay."""
         if isinstance(value, dict):
             type_name = value.get("@type", "")
             if (
@@ -275,6 +302,7 @@ class TransientGeminiError(RuntimeError):
         status_code: int | None = None,
         defer_remaining: bool = False,
     ):
+        """Record the HTTP status and whether remaining documents should defer."""
         super().__init__(message)
         self.status_code = status_code
         self.defer_remaining = defer_remaining
@@ -399,6 +427,7 @@ class GeminiTranscriber:
         title: str,
         source: str,
         has_native_typed_text: bool = False,
+        previous_context: str = "",
     ) -> str:
         """Transcribe a page image, retrying transient model/API failures."""
         try:
@@ -407,7 +436,7 @@ class GeminiTranscriber:
             raise RuntimeError("Install the packages listed in requirements.txt") from exc
 
         prompt = build_transcription_prompt(
-            page_number, title, source, has_native_typed_text
+            page_number, title, source, has_native_typed_text, previous_context
         )
         image_part = types.Part.from_bytes(
             data=image_path.read_bytes(), mime_type="image/jpeg"
@@ -420,6 +449,7 @@ class GeminiTranscriber:
         title: str,
         source: str,
         has_native_typed_text: bool = False,
+        previous_context: str = "",
     ) -> dict[int, str]:
         """Transcribe 1 or more pages in one request, falling back per page on parse mismatch."""
         if not pages:
@@ -428,7 +458,12 @@ class GeminiTranscriber:
             page_number, image_path = pages[0]
             return {
                 page_number: self.transcribe_page(
-                    image_path, page_number, title, source, has_native_typed_text
+                    image_path,
+                    page_number,
+                    title,
+                    source,
+                    has_native_typed_text,
+                    previous_context,
                 )
             }
 
@@ -439,7 +474,7 @@ class GeminiTranscriber:
 
         page_numbers = [page_number for page_number, _ in pages]
         prompt = build_batch_transcription_prompt(
-            page_numbers, title, source, has_native_typed_text
+            page_numbers, title, source, has_native_typed_text, previous_context
         )
         contents: list[object] = [prompt]
         for _page_number, image_path in pages:
@@ -458,9 +493,17 @@ class GeminiTranscriber:
             f"Batch response for {label} did not match page delimiters; "
             "falling back to single-page requests."
         )
-        return {
-            page_number: self.transcribe_page(
-                image_path, page_number, title, source, has_native_typed_text
+        fallback: dict[int, str] = {}
+        context = previous_context
+        for page_number, image_path in pages:
+            text = self.transcribe_page(
+                image_path,
+                page_number,
+                title,
+                source,
+                has_native_typed_text,
+                context,
             )
-            for page_number, image_path in pages
-        }
+            fallback[page_number] = text
+            context = "\n".join(text.splitlines()[-3:])
+        return fallback

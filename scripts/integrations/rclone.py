@@ -139,12 +139,18 @@ def publish_outputs(
     source_root: Path,
     output_directories: tuple[Path, ...],
     config_content: str,
+    exclude_internal_state: bool = False,
 ) -> int:
     """Copy managed folders to each configured rclone-backed cloud destination."""
     if not destinations:
         return 0
     temporary_directory, environment = create_environment(config_content)
     copied = 0
+    extra_flags = (
+        ["--exclude", ".*", "--exclude", ".*/**"]
+        if exclude_internal_state
+        else []
+    )
     try:
         for provider, remote in destinations:
             for output_directory in output_directories:
@@ -159,6 +165,7 @@ def publish_outputs(
                         str(source_path),
                         destination,
                         "--create-empty-src-dirs",
+                        *extra_flags,
                     ],
                     environment,
                 )

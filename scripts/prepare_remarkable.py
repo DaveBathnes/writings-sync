@@ -32,6 +32,7 @@ class RemarkableArchiveDocument:
     last_modified: int
     visible_name: str
     seen_archives: tuple[str, ...]
+    created_time: int = 0
 
 
 def _safe_member_path(name: str) -> PurePosixPath | None:
@@ -58,21 +59,24 @@ def _validate_document_id(document_id: str, source_label: str) -> None:
         raise RuntimeError(f"Invalid reMarkable document ID: {source_label}")
 
 
-def _parse_metadata_bytes(raw: bytes, fallback_name: str) -> tuple[int, str]:
-    """Extract numeric lastModified timestamp and visibleName from .metadata JSON."""
+def _parse_metadata_bytes(raw: bytes, fallback_name: str) -> tuple[int, int, str]:
+    """Extract createdTime, lastModified timestamps and visibleName from .metadata JSON."""
     try:
         payload = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
-        return 0, fallback_name
+        return 0, 0, fallback_name
     if not isinstance(payload, dict):
-        return 0, fallback_name
-    raw_modified = payload.get("lastModified", 0)
+        return 0, 0, fallback_name
     try:
-        last_modified = int(raw_modified)
+        created_time = int(payload.get("createdTime", 0))
+    except (TypeError, ValueError):
+        created_time = 0
+    try:
+        last_modified = int(payload.get("lastModified", 0))
     except (TypeError, ValueError):
         last_modified = 0
     visible_name = str(payload.get("visibleName") or fallback_name).strip() or fallback_name
-    return last_modified, visible_name
+    return created_time, last_modified, visible_name
 
 
 def _extract_archive(archive: Path, target_dir: Path, only_document_id: str | None = None) -> int:
@@ -122,7 +126,7 @@ def discover_remarkable_documents(
         return {}
 
     previous_documents = previous_documents or {}
-    candidates: dict[str, list[tuple[tuple[int, int, str], Path | None, Path, int, str, str]]] = {}
+    candidates: dict[str, list[tuple[tuple[int, int, str], Path | None, Path, int, int, str, str]]] = {}
 
     for archive in sorted(source_dir.rglob("*")):
         if (
@@ -147,7 +151,7 @@ def discover_remarkable_documents(
                         continue
                     document_id = member_path.stem
                     _validate_document_id(document_id, entry.filename)
-                    last_modified, visible_name = _parse_metadata_bytes(
+                    created_time, last_modified, visible_name = _parse_metadata_bytes(
                         zf.read(entry), logical_path.name
                     )
                     prev_entry = previous_documents.get(document_id)
@@ -159,7 +163,15 @@ def discover_remarkable_documents(
                     is_newly_seen = 1 if (prev_seen and relative_posix not in prev_seen) else 0
                     rank = (last_modified, is_newly_seen, relative_posix)
                     candidates.setdefault(document_id, []).append(
-                        (rank, archive, logical_path, last_modified, visible_name, relative_posix)
+                        (
+                            rank,
+                            archive,
+                            logical_path,
+                            created_time,
+                            last_modified,
+                            visible_name,
+                            relative_posix,
+                        )
                     )
         except zipfile.BadZipFile as exc:
             raise RuntimeError(f"Invalid reMarkable archive: {archive}") from exc
@@ -172,19 +184,27 @@ def discover_remarkable_documents(
         _validate_document_id(document_id, metadata_file.name)
         if document_id in candidates:
             continue
-        last_modified, visible_name = _parse_metadata_bytes(
+        created_time, last_modified, visible_name = _parse_metadata_bytes(
             metadata_file.read_bytes(), document_id
         )
         relative_posix = metadata_file.relative_to(source_dir).as_posix()
         rank = (last_modified, 0, relative_posix)
         candidates[document_id] = [
-            (rank, None, Path(visible_name), last_modified, visible_name, relative_posix)
+            (
+                rank,
+                None,
+                Path(visible_name),
+                created_time,
+                last_modified,
+                visible_name,
+                relative_posix,
+            )
         ]
 
     selected: dict[str, RemarkableArchiveDocument] = {}
     for document_id, doc_candidates in sorted(candidates.items()):
-        seen = tuple(sorted({item[5] for item in doc_candidates}))
-        _, archive_path, logical_path, last_modified, visible_name, _ = max(
+        seen = tuple(sorted({item[6] for item in doc_candidates}))
+        _, archive_path, logical_path, created_time, last_modified, visible_name, _ = max(
             doc_candidates, key=lambda item: item[0]
         )
         selected[document_id] = RemarkableArchiveDocument(
@@ -194,6 +214,7 @@ def discover_remarkable_documents(
             last_modified=last_modified,
             visible_name=visible_name,
             seen_archives=seen,
+            created_time=created_time,
         )
     return selected
 

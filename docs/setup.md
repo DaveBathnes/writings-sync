@@ -18,8 +18,6 @@ python3 scripts/configure_secrets.py --rclone-config /path/to/rclone.conf
 - On repeat runs, the wizard offers to keep your existing `RMAPI_DEVICE_TOKEN` and `GEMINI_API_KEY` without reading their secret values.
 - Unmentioned secrets are left untouched; to delete an unused secret completely, remove it in **Settings → Secrets and variables → Actions**.
 
----
-
 ## Configuring Sources
 
 Choose one or both sources when prompted:
@@ -43,15 +41,11 @@ No local `rmapi` or Go installation is required.
 2. Copy the **one-time device code** and paste it into the hidden prompt.
 3. The wizard exchanges that code for a persistent `RMAPI_DEVICE_TOKEN`. Each GitHub Actions run exchanges the device token for a fresh session token automatically.
 
----
-
 ## Configuring Gemini
 
 1. Create an API key in [Google AI Studio](https://aistudio.google.com/apikey).
 2. Paste it into the wizard to set `GEMINI_API_KEY`.
 3. Review Google's API terms before syncing confidential or sensitive notes.
-
----
 
 ## Configuring Output Destinations
 
@@ -79,8 +73,6 @@ Using a dedicated private GitHub repository gives the pipeline fast, atomic chec
 
 > [!WARNING]
 > Keep cloud output folders separate from your Google Drive source folder so generated PDFs are never re-ingested as inputs.
-
----
 
 ## Updating Existing Credentials
 

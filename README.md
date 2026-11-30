@@ -19,8 +19,6 @@ flowchart LR
 - **Multi-tablet deduplication:** Automatically picks the newest note across per-device Boox folders and deduplicates moved or renamed reMarkable notes by document UUID.
 - **Resilient checkpointing:** Commits raw sources, rendered PDFs, and page-by-page Gemini progress to a private GitHub archive so interrupted runs resume without redoing work.
 
----
-
 ## Quick Start
 
 ### Prerequisites
@@ -46,8 +44,6 @@ flowchart LR
 > [!TIP]
 > Need to update just one setting later (such as your Drive source URL or OAuth output token) or pass an existing `rclone.conf`? See the [Setup Guide](docs/setup.md#updating-existing-credentials).
 
----
-
 ## Output Folder Layout
 
 Managed folders are written to the root of your private GitHub archive repository and/or inside your configured Google Drive / OneDrive output folder:
@@ -59,15 +55,11 @@ Managed folders are written to the root of your private GitHub archive repositor
 | `reMarkable/` | Rendered PDFs preserving your reMarkable folder tree | Deduplicated by document UUID; omits typed-only notes |
 | `Markdown/` | Generated `.md` notes and `assets/` page images | Mirrors active notes in GitHub; copy-only in cloud |
 
----
-
 ## Documentation
 
 - **[Setup Guide](docs/setup.md)** — Detailed walkthrough for Google Drive service accounts, reMarkable pairing, private GitHub archives, OAuth vs. Shared Drives, and targeted secret updates.
 - **[Configuration Reference](docs/configuration.md)** — All GitHub Actions secrets, repository variables, reMarkable hardware profiles (`Paper Pro`, `Paper Pro Move`, `Paper Pure`), and Gemini rate-limit settings.
 - **[Architecture & Troubleshooting](docs/architecture.md)** — Pipeline stages, incremental caching/checkpointing internals, module map, and common error fixes.
-
----
 
 ## Local Checks
 

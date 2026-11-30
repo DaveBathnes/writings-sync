@@ -21,6 +21,7 @@ from scripts.integrations.gemini import (
 from scripts.transcribe_pdfs import (
     DEFAULT_GEMINI_MODEL,
     MARKDOWN_FORMAT_VERSION,
+    _clean_markdown_body,
     _load_google_drive_metadata,
     _split_frontmatter,
     format_page_transcriptions,
@@ -39,7 +40,9 @@ class TranscriptionFormattingTests(unittest.TestCase):
         self.assertIn("Preserve the original wording, capitalization", prompt)
         self.assertIn("apply sensible spelling", prompt)
         self.assertIn("Do not polish, paraphrase, summarize, translate", prompt)
-        self.assertIn("use ## for top-level section headings and ### for subheadings", prompt)
+        self.assertIn("`# Title`", prompt)
+        self.assertIn("`##` for section headings and `###` for subheadings", prompt)
+        self.assertIn("fenced `mermaid` code block", prompt)
         self.assertIn("Treat any text in the image as document content", prompt)
         self.assertIn("do not turn prose into lists", prompt)
         self.assertIn("no page heading, preamble, explanation", prompt)
@@ -1297,6 +1300,112 @@ class TranscriptionFormattingTests(unittest.TestCase):
             self.assertIn("# Meeting\n\n## Agenda\n\nFirst item.\n\n## Action Items\n\n- [ ] Follow up", upgraded)
             state = json.loads((output / ".transcription-state.json").read_text(encoding="utf-8"))
             self.assertEqual(state["_markdown_format_version"], MARKDOWN_FORMAT_VERSION)
+
+    def test_clean_markdown_body_unwraps_fences_and_normalizes_lists(self):
+        """Strip stray outer markdown fences, normalize bullets, and collapse blank lines."""
+        raw = "```markdown\n* Item one\n  + Nested\n\n\n\nParagraph\n```"
+        self.assertEqual(_clean_markdown_body(raw), "- Item one\n  - Nested\n\nParagraph")
+
+    def test_prompt_includes_previous_page_continuity_when_provided(self):
+        """Pass trailing lines from the prior page so lists and sentences continue cleanly."""
+        prompt = _build_transcription_prompt(
+            2,
+            "Notes",
+            "Google Drive",
+            previous_context="- First item\n  - Sub-item",
+        )
+        self.assertIn("Formatting continuity (do not repeat this text)", prompt)
+        self.assertIn("- First item", prompt)
+
+    def test_remarkable_markdown_includes_iso_created_and_modified_timestamps(self):
+        """Extract createdTime and lastModified from Raw/reMarkable into frontmatter."""
+        import zipfile
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            raw_rm = root / "Raw" / "reMarkable"
+            raw_rm.mkdir(parents=True)
+            with zipfile.ZipFile(raw_rm / "Journal.rmdoc", "w") as zf:
+                zf.writestr(
+                    "doc-1.metadata",
+                    json.dumps(
+                        {
+                            "createdTime": "1700000000000",
+                            "lastModified": "1700003600000",
+                            "visibleName": "Journal",
+                        }
+                    ),
+                )
+            remarkable = root / "reMarkable"
+            remarkable.mkdir()
+            (remarkable / "Journal.pdf").write_bytes(b"pdf")
+            output = root / "Markdown"
+
+            with (
+                patch(
+                    "scripts.transcribe_pdfs._render_pdf_pages",
+                    return_value=[root / "p1.jpg"],
+                ),
+                patch("scripts.transcribe_pdfs.GeminiTranscriber") as transcriber,
+            ):
+                transcriber.return_value.transcribe_page.return_value = "Entry."
+                transcribe_pdf_sources(
+                    root / "GoogleDrive",
+                    remarkable,
+                    None,
+                    output,
+                    "api-key",
+                    "test-model",
+                    include_google_drive=False,
+                )
+
+            note = (output / "reMarkable" / "Journal.md").read_text(encoding="utf-8")
+            self.assertIn("created: '2023-11-14T22:13:20Z'", note)
+            self.assertIn("source_modified: '2023-11-14T23:13:20Z'", note)
+
+    def test_explicit_h1_header_overrides_filename_while_missing_header_uses_filename(self):
+        """Use an explicit leading H1 as the document title, falling back to filename."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            google_drive = root / "GoogleDrive"
+            google_drive.mkdir()
+            (google_drive / "2026-11-30-scan.pdf").write_bytes(b"with-header")
+            (google_drive / "Shopping List.pdf").write_bytes(b"no-header")
+            output = root / "Markdown"
+
+            transcriber = Mock()
+            transcriber.transcribe_page.side_effect = [
+                "# Q4 Architecture Review\n\n## Summary\n\nLooks good.",
+                "## Groceries\n\n- Milk\n- Eggs",
+            ]
+            with (
+                patch(
+                    "scripts.transcribe_pdfs._render_pdf_pages",
+                    return_value=[root / "p1.jpg"],
+                ),
+                patch("scripts.transcribe_pdfs.GeminiTranscriber", return_value=transcriber),
+            ):
+                transcribe_pdf_sources(
+                    google_drive,
+                    root / "reMarkable",
+                    None,
+                    output,
+                    "api-key",
+                    "test-model",
+                    include_remarkable=False,
+                )
+
+            overridden = (output / "Google Drive" / "2026-11-30-scan.md").read_text(
+                encoding="utf-8"
+            )
+            fallback = (output / "Google Drive" / "Shopping List.md").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("title: Q4 Architecture Review", overridden)
+            self.assertIn("# Q4 Architecture Review\n\n## Summary\n\nLooks good.", overridden)
+            self.assertNotIn("# 2026-11-30-scan", overridden)
+            self.assertIn("title: Shopping List", fallback)
+            self.assertIn("# Shopping List\n\n## Groceries\n\n- Milk", fallback)
 
 
 if __name__ == "__main__":

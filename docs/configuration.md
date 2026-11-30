@@ -20,8 +20,6 @@ All credentials are stored in **Settings → Secrets and variables → Actions**
 | `OUTPUT_ONEDRIVE_REMOTE` | If OneDrive output | rclone destination path, e.g., `onedrive:Documents/Writings`. |
 | `RCLONE_CONFIG_CONTENT` | If cloud output | rclone configuration containing sections for all enabled cloud outputs. |
 
----
-
 ## GitHub Actions Variables
 
 Set optional non-secret tuning values under **Settings → Secrets and variables → Actions → Variables**:
@@ -32,8 +30,6 @@ Set optional non-secret tuning values under **Settings → Secrets and variables
 | `REMARKABLE_DEVICE_MAP` | *(unset)* | JSON object mapping specific document UUIDs to device profiles, e.g. `{"<uuid>": "Paper Pro Move"}`. |
 | `GEMINI_MIN_REQUEST_INTERVAL_SECONDS` | `12` | Minimum delay in seconds between consecutive Gemini API requests (including retries). |
 | `GEMINI_PAGES_PER_BATCH` | `5` | Maximum number of PDF pages sent per Gemini API request (falls back to single-page on delimiter mismatch). |
-
----
 
 ## reMarkable Device Profiles
 
@@ -53,8 +49,6 @@ To override individual documents in a mixed-device account, find the document UU
   "9a8b7c6d-5678-4fed-8cba-fedcba987654": "Paper Pure"
 }
 ```
-
----
 
 ## Gemini Pacing & Retry Policy
 

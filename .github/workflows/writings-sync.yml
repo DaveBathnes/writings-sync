@@ -3,7 +3,7 @@ name: writings-sync
 on:
   workflow_dispatch:
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "11,41 * * * *"
 
 concurrency:
   group: writings-sync
@@ -15,6 +15,7 @@ permissions:
 jobs:
   sync-docs:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     permissions:
       contents: read
       id-token: write

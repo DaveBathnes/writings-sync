@@ -452,6 +452,7 @@ def publish_outputs(
             source_root,
             output_directories,
             config_content,
+            exclude_internal_state=bool(github_repository),
         )
     return copied
 

@@ -731,6 +731,33 @@ class OutputPublishingTests(unittest.TestCase):
 
             self.assertEqual(len(clone_calls), 1)
 
+    def test_excludes_internal_dot_files_from_cloud_when_github_is_configured(self):
+        """Keep .remarkable-typed-text and state JSON out of Google Drive / OneDrive."""
+        with tempfile.TemporaryDirectory() as temporary:
+            source_root = Path(temporary)
+            (source_root / "Markdown").mkdir()
+            (source_root / "Markdown" / "note.md").write_text("hi", encoding="utf-8")
+
+            with (
+                patch("scripts.publish_outputs.shutil.which", return_value="git"),
+                patch("scripts.publish_outputs._publish_github_outputs", return_value=1),
+                patch("scripts.integrations.rclone.subprocess.Popen") as popen,
+            ):
+                popen.side_effect = lambda *_args, **_kwargs: FakeRcloneProcess()
+                publish_outputs(
+                    source_root,
+                    "gdrive:Writings",
+                    "",
+                    "[gdrive]\ntype = drive\n",
+                    github_repository="owner/archive",
+                    github_token="token",
+                )
+
+        rclone_cmd = popen.call_args.args[0]
+        self.assertIn("--exclude", rclone_cmd)
+        self.assertIn(".*", rclone_cmd)
+        self.assertIn(".*/**", rclone_cmd)
+
 
 if __name__ == "__main__":
     unittest.main()

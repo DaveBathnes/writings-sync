@@ -10,8 +10,6 @@
 4. **`transcribe`** — Rasterizes changed PDF pages to 144 DPI JPEGs (reusing existing page images on resume) and sends uncached pages to Gemini. Checkpoints page-level progress in `Markdown/.transcription-state.json` after each page, and pushes partial progress to GitHub if an unhandled error aborts the stage.
 5. **`publish`** — Commits final updates to the private GitHub archive (reusing the runner-local checkout from `restore`) and copies changed folders to configured Google Drive / OneDrive remotes via `rclone copy`. Manual `workflow_dispatch` runs publish all managed folders to seed newly added destinations.
 
----
-
 ## Caching & Efficiency Design
 
 | Layer | Mechanism |
@@ -22,8 +20,6 @@
 | **Page-level Gemini cache** | `Markdown/.transcription-state.json` caches transcripts per page and PDF digest so unchanged pages never incur repeat Gemini calls. |
 | **Runner-local Git cache** | `publish_outputs.py` keeps the cloned GitHub archive in `$RUNNER_TEMP` across `restore`, intermediate checkpoints, and final `publish`, syncing only modified files. |
 | **No-op runs** | When neither source has changes or pending deferred work, rendering, Gemini transcription, `rclone` installation, and publishing are skipped completely. |
-
----
 
 ## Codebase Layout
 
@@ -42,8 +38,6 @@
 | `scripts/integrations/remarkable.py` | `rmapi` build/auth, Remarks Nix/Docker lifecycle, and incremental render state management. |
 | `scripts/integrations/gemini.py` | Source-aware transcription prompt, request pacing, and exponential backoff retry policy. |
 | `scripts/integrations/rclone.py` | Remote config validation and streaming `rclone copy` / `restore` execution. |
-
----
 
 ## Troubleshooting
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -57,3 +58,18 @@ def write_json_atomic(path: Path, value: Any) -> None:
         encoding="utf-8",
     )
     os.replace(temporary, path)
+
+
+def format_epoch_ms(value: object) -> str | None:
+    """Convert a positive millisecond Unix timestamp to an ISO-8601 UTC string."""
+    if isinstance(value, bool):
+        return None
+    try:
+        millis = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    if millis <= 0:
+        return None
+    return datetime.fromtimestamp(millis / 1000, tz=timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
