@@ -3,30 +3,40 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import re
-import shutil
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 from typing import Mapping
 
 if __package__:
+    from .common import read_json_dict, write_json_atomic
     from .integrations import remarkable as remarkable_integration
+    from .publish_outputs import publish_outputs, restore_outputs
+    from .remarkable_source_hash import save_source_fingerprint
+    from .sync_google_drive import sync_from_environment as sync_google_drive_from_env
     from .transcribe_pdfs import (
+        DEFAULT_GEMINI_MODEL,
+        MARKDOWN_FORMAT_VERSION,
+        MARKDOWN_FORMAT_VERSION_KEY,
         _pending_sources,
         _store_pending_sources,
-        _write_json,
+        transcribe_pdf_sources,
     )
 else:
     import integrations.remarkable as remarkable_integration
-
+    from common import read_json_dict, write_json_atomic
+    from publish_outputs import publish_outputs, restore_outputs
+    from remarkable_source_hash import save_source_fingerprint
+    from sync_google_drive import sync_from_environment as sync_google_drive_from_env
     from transcribe_pdfs import (
+        DEFAULT_GEMINI_MODEL,
+        MARKDOWN_FORMAT_VERSION,
+        MARKDOWN_FORMAT_VERSION_KEY,
         _pending_sources,
         _store_pending_sources,
-        _write_json,
+        transcribe_pdf_sources,
     )
 
 
@@ -38,7 +48,7 @@ REMARKS_REVISION = remarkable_integration.REMARKS_REVISION
 REMARKS_NIXPKGS_REVISION = remarkable_integration.REMARKS_NIXPKGS_REVISION
 RENDERED_SOURCES_KEY = "_rendered_sources"
 REMARKABLE_RENDER_VERSION_KEY = "_remarkable_render_version"
-REMARKABLE_RENDER_VERSION = 2
+REMARKABLE_RENDER_VERSION = 3
 _configure_remarks_fontconfig = remarkable_integration.configure_remarks_fontconfig
 
 
@@ -138,14 +148,29 @@ def _write_github_environment(values: Mapping[str, bool]) -> None:
             output.write(f"{name}={str(value).lower()}\n")
 
 
+def _has_untranscribed_pdfs(
+    source_name: str, source_dir: Path, state: Mapping[str, object]
+) -> bool:
+    """Return True if any non-remarks PDF in source_dir lacks a completed transcription."""
+    if not source_dir.is_dir():
+        return False
+    for pdf_path in source_dir.rglob("*"):
+        if (
+            not pdf_path.is_file()
+            or pdf_path.suffix.casefold() != ".pdf"
+            or pdf_path.name.casefold().endswith("_remarks.pdf")
+        ):
+            continue
+        cache_key = f"{source_name}/{pdf_path.relative_to(source_dir).as_posix()}"
+        entry = state.get(cache_key)
+        if not isinstance(entry, Mapping) or not entry.get("complete", True):
+            return True
+    return False
+
+
 def _load_transcription_state() -> dict:
     """Load persisted note state used to resume work after a runner is replaced."""
-    state_path = REPOSITORY_ROOT / "Markdown" / ".transcription-state.json"
-    try:
-        state = json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return state if isinstance(state, dict) else {}
+    return read_json_dict(REPOSITORY_ROOT / "Markdown" / ".transcription-state.json")
 
 
 def _mark_transcription_sources_pending(sources: set[str]) -> None:
@@ -164,7 +189,9 @@ def _mark_transcription_sources_pending(sources: set[str]) -> None:
                 state[RENDERED_SOURCES_KEY] = rendered_sources
             else:
                 state.pop(RENDERED_SOURCES_KEY, None)
-    _write_json(REPOSITORY_ROOT / "Markdown" / ".transcription-state.json", state)
+    write_json_atomic(
+        REPOSITORY_ROOT / "Markdown" / ".transcription-state.json", state
+    )
 
 
 def _mark_remarkable_rendered() -> None:
@@ -177,7 +204,9 @@ def _mark_remarkable_rendered() -> None:
         rendered_sources.append("reMarkable")
     state[RENDERED_SOURCES_KEY] = rendered_sources
     state[REMARKABLE_RENDER_VERSION_KEY] = REMARKABLE_RENDER_VERSION
-    _write_json(REPOSITORY_ROOT / "Markdown" / ".transcription-state.json", state)
+    write_json_atomic(
+        REPOSITORY_ROOT / "Markdown" / ".transcription-state.json", state
+    )
 
 
 def _remarkable_render_is_current(state: dict) -> bool:
@@ -190,65 +219,43 @@ def _remarkable_render_is_current(state: dict) -> bool:
     )
 
 
-def _publish_checkpoint(*arguments: str) -> None:
-    """Persist an intermediate checkpoint to GitHub when it is configured."""
-    if os.environ.get("OUTPUT_GITHUB_REPOSITORY", "").strip():
-        arguments = (*arguments, "--github-only")
-    _run_script("publish_outputs.py", *arguments)
-
-
-def _configure_remarks_fontconfig(source_directory: Path) -> None:
-    """Point the Remarks container at the bundled RMC fonts and a real config."""
-    flake_path = source_directory / "flake.nix"
-    flake = flake_path.read_text(encoding="utf-8")
-    fontconfig_setting = 'Env = [ "FONTCONFIG_FILE=${remarksFontconfig}" ];'
-    if fontconfig_setting in flake:
-        return
-
-    build_anchor = "        dockerBinary = pkgs.dockerTools.buildImage {"
-    docker_config = '''          config = {
-            Entrypoint = [ "${remarksBin}/bin/remarks" ];
-          };'''
-    updated_docker_config = '''          config = {
-            Env = [ "FONTCONFIG_FILE=${remarksFontconfig}" ];
-            Entrypoint = [ "${remarksBin}/bin/remarks" ];
-          };'''
-    if flake.count(build_anchor) != 1 or flake.count(docker_config) != 1:
-        raise RuntimeError(
-            "The pinned Remarks flake layout changed; cannot configure its "
-            "bundled fontconfig safely."
-        )
-
-    fontconfig_definition = '''        remarksFontconfig = pkgs.makeFontsConf {
-          fontDirectories = [
-            "${pythonSet.rmc}/${python.sitePackages}/rmc/assets/fonts"
-          ];
-        };
-
-'''
-    flake = flake.replace(build_anchor, fontconfig_definition + build_anchor, 1)
-    flake = flake.replace(docker_config, updated_docker_config, 1)
-    flake_path.write_text(flake, encoding="utf-8")
-
-
-def _load_remarks_image(image_archive: Path) -> str:
-    """Load a saved Remarks image and return the tag reported by Docker."""
-    load_result = _run(
-        ["docker", "load", "--input", str(image_archive)],
-        capture_output=True,
-        text=True,
+def _output_settings(environment: Mapping[str, str]):
+    """Build common output arguments from environment settings."""
+    return (
+        REPOSITORY_ROOT,
+        environment.get("OUTPUT_GOOGLE_DRIVE_REMOTE", ""),
+        environment.get("OUTPUT_ONEDRIVE_REMOTE", ""),
+        environment.get("RCLONE_CONFIG_CONTENT", ""),
+        Path(environment.get("GOOGLE_DRIVE_OUTPUT_DIR") or "GoogleDrive"),
+        environment.get("OUTPUT_GITHUB_REPOSITORY", ""),
+        environment.get("OUTPUT_GITHUB_TOKEN", ""),
     )
-    image = next(
-        (
-            line.removeprefix("Loaded image: ")
-            for line in load_result.stdout.splitlines()
-            if line.startswith("Loaded image: remarks-bin:")
-        ),
-        None,
+
+
+def _restore_archive(environment: Mapping[str, str]) -> int:
+    """Restore persisted managed folders into REPOSITORY_ROOT."""
+    return restore_outputs(*_output_settings(environment))
+
+
+def _publish_archive(
+    environment: Mapping[str, str],
+    only: tuple[Path, ...] | None = None,
+    github_only: bool = False,
+) -> int:
+    """Publish selected managed folders to configured destinations."""
+    return publish_outputs(
+        *_output_settings(environment),
+        only=only,
+        github_only=github_only,
     )
-    if image is None:
-        raise RuntimeError("Docker did not report loading the expected Remarks image.")
-    return image
+
+
+def _publish_checkpoint(*directories: str) -> None:
+    """Persist an intermediate checkpoint, targeting GitHub only when configured."""
+    environment = os.environ
+    github_only = bool(environment.get("OUTPUT_GITHUB_REPOSITORY", "").strip())
+    only = tuple(Path(directory) for directory in directories) if directories else None
+    _publish_archive(environment, only=only, github_only=github_only)
 
 
 def _run(
@@ -258,7 +265,7 @@ def _run(
     capture_output: bool = False,
     text: bool = False,
 ):
-    """Run a pipeline command from the repository and fail immediately on errors."""
+    """Run an external CLI command and fail immediately on errors."""
     return subprocess.run(
         command,
         cwd=cwd,
@@ -267,18 +274,6 @@ def _run(
         capture_output=capture_output,
         text=text,
     )
-
-
-def _run_script(script: str, *arguments: str, capture_output: bool = False) -> str:
-    """Run one of the repository's existing command-line processing scripts."""
-    result = subprocess.run(
-        [sys.executable, str(REPOSITORY_ROOT / "scripts" / script), *arguments],
-        cwd=REPOSITORY_ROOT,
-        check=True,
-        capture_output=capture_output,
-        text=True,
-    )
-    return result.stdout.strip() if capture_output else ""
 
 
 def _runner_temp() -> Path:
@@ -304,51 +299,46 @@ def _sync_remarkable(executable: Path, config_file: Path) -> bool:
         config_file,
         os.environ,
         _run,
-        _run_script,
     )
+
+
+def _sync_google_drive(environment: Mapping[str, str]) -> bool:
+    """Incrementally sync Google Drive PDFs in-process and return change status."""
+    _count, changed = sync_google_drive_from_env(environment, REPOSITORY_ROOT)
+    return changed
 
 
 def sync_sources() -> None:
     """Restore prior outputs and download the configured sources for this run."""
-    _run_script("publish_outputs.py", "--restore")
     environment = os.environ
+    _restore_archive(environment)
+
+    remarkable_enabled = (
+        environment.get("REMARKABLE_ENABLED", "false").casefold() == "true"
+    )
+    google_drive_enabled = (
+        environment.get("GOOGLE_DRIVE_ENABLED", "false").casefold() == "true"
+    )
     remarkable_changed = False
     google_drive_changed = False
-    if environment.get("REMARKABLE_ENABLED", "false").casefold() == "true":
+
+    if remarkable_enabled:
         executable, config_file = _prepare_rmapi()
         remarkable_changed = _sync_remarkable(executable, config_file)
-    if environment.get("GOOGLE_DRIVE_ENABLED", "false").casefold() == "true":
-        output = _run_script("sync_google_drive.py", capture_output=True)
-        output_lines = output.splitlines()
-        change_marker = next(
-            (
-                line
-                for line in output_lines
-                if line.startswith("GOOGLE_DRIVE_SOURCE_CHANGED=")
-            ),
-            None,
-        )
-        google_drive_changed = (
-            change_marker.split("=", 1)[1].casefold() == "true"
-            if change_marker is not None
-            else True
-        )
-        for line in output_lines:
-            if not line.startswith("GOOGLE_DRIVE_SOURCE_CHANGED="):
-                print(line)
+    if google_drive_enabled:
+        google_drive_changed = _sync_google_drive(environment)
 
     newly_synced_sources = set()
     if remarkable_changed:
         newly_synced_sources.add("reMarkable")
     if google_drive_changed:
         newly_synced_sources.add("Google Drive")
+
     if newly_synced_sources:
         if remarkable_changed:
-            _run_script(
-                "remarkable_source_hash.py",
-                "Raw/reMarkable",
-                "Raw/.remarkable-source-state.json",
-                "--update",
+            save_source_fingerprint(
+                REPOSITORY_ROOT / "Raw" / "reMarkable",
+                REPOSITORY_ROOT / "Raw" / ".remarkable-source-state.json",
             )
         _mark_transcription_sources_pending(newly_synced_sources)
 
@@ -361,24 +351,17 @@ def sync_sources() -> None:
                 .as_posix()
             )
         changed_directories.append("Markdown")
-        publish_arguments = [
-            value
-            for directory in changed_directories
-            for value in ("--only", directory)
-        ]
         print("Publishing downloaded source snapshots before rendering/transcription.")
-        _publish_checkpoint(*publish_arguments)
+        _publish_checkpoint(*changed_directories)
 
     state = _load_transcription_state()
     pending_sources = _pending_sources(state)
-    remarkable_enabled = (
-        environment.get("REMARKABLE_ENABLED", "false").casefold() == "true"
-    )
-    google_drive_enabled = (
-        environment.get("GOOGLE_DRIVE_ENABLED", "false").casefold() == "true"
+    markdown_upgrade_needed = bool(state) and (
+        state.get(MARKDOWN_FORMAT_VERSION_KEY) != MARKDOWN_FORMAT_VERSION
     )
     remarkable_changed = remarkable_changed or (
-        remarkable_enabled and "reMarkable" in pending_sources
+        remarkable_enabled
+        and ("reMarkable" in pending_sources or markdown_upgrade_needed)
     )
     remarkable_changed = remarkable_changed or (
         remarkable_enabled and not _remarkable_render_is_current(state)
@@ -386,8 +369,21 @@ def sync_sources() -> None:
     remarkable_render_required = remarkable_changed and (
         not _remarkable_render_is_current(state)
     )
-    google_drive_changed = google_drive_changed or (
-        google_drive_enabled and "Google Drive" in pending_sources
+    google_drive_changed = (
+        google_drive_changed
+        or (
+            google_drive_enabled
+            and ("Google Drive" in pending_sources or markdown_upgrade_needed)
+        )
+        or (
+            google_drive_enabled
+            and _has_untranscribed_pdfs(
+                "Google Drive",
+                REPOSITORY_ROOT
+                / Path(environment.get("GOOGLE_DRIVE_OUTPUT_DIR") or "GoogleDrive"),
+                state,
+            )
+        )
     )
     print(f"reMarkable source changed: {str(remarkable_changed).lower()}")
     print(f"Google Drive source changed: {str(google_drive_changed).lower()}")
@@ -400,15 +396,8 @@ def sync_sources() -> None:
     )
 
 
-def _reset_directory(directory: Path) -> None:
-    """Replace a generated directory with an empty one before rendering fresh data."""
-    if directory.exists():
-        shutil.rmtree(directory)
-    directory.mkdir(parents=True, exist_ok=True)
-
-
 def _render_remarks(input_directory: Path, output_directory: Path) -> None:
-    """Build and run the open-source Remarks renderer for reMarkable exports."""
+    """Build and run the open-source Remarks renderer for unpacked reMarkable files."""
     remarkable_integration.render(
         REPOSITORY_ROOT,
         _runner_temp(),
@@ -416,14 +405,26 @@ def _render_remarks(input_directory: Path, output_directory: Path) -> None:
         input_directory,
         output_directory,
         _run,
-        _run_script,
+        configure_fontconfig=_configure_remarks_fontconfig,
+        write_github_environment=_write_github_environment,
+    )
+
+
+def _render_remarkable_incremental() -> int:
+    """Incrementally render changed reMarkable documents in a single container."""
+    return remarkable_integration.render_incremental(
+        REPOSITORY_ROOT,
+        _runner_temp(),
+        os.environ,
+        REMARKABLE_RENDER_VERSION,
+        _run,
         configure_fontconfig=_configure_remarks_fontconfig,
         write_github_environment=_write_github_environment,
     )
 
 
 def render_changed_sources() -> None:
-    """Render changed reMarkable inputs and save PDFs before transcription begins."""
+    """Render changed reMarkable inputs and checkpoint PDFs before transcription."""
     environment = os.environ
     remarkable_changed = (
         environment.get("REMARKABLE_SOURCE_CHANGED", "false").casefold() == "true"
@@ -432,28 +433,37 @@ def render_changed_sources() -> None:
     if render_required is None:
         render_required = str(remarkable_changed).lower()
     render_required = render_required.casefold() == "true"
-    remarkable_enabled = environment.get("REMARKABLE_ENABLED", "false").casefold() == "true"
+    remarkable_enabled = (
+        environment.get("REMARKABLE_ENABLED", "false").casefold() == "true"
+    )
     if not remarkable_enabled or not render_required:
         print("No changed reMarkable source; skipping rendering.")
         return
 
-    runner_temp = _runner_temp()
-    remarks_input = runner_temp / "remarks-input"
-    remarks_output = runner_temp / "remarks-output"
-
-    _reset_directory(REPOSITORY_ROOT / "reMarkable")
-    _reset_directory(remarks_input)
-    _reset_directory(remarks_output)
-    _render_remarks(remarks_input, remarks_output)
-    _reset_directory(REPOSITORY_ROOT / "Markdown" / ".remarkable-typed-text")
-    _run_script(
-        "publish_remarkable_pdfs.py",
-        str(remarks_output),
-        "reMarkable",
-        "Markdown",
-    )
+    _render_remarkable_incremental()
     _mark_remarkable_rendered()
-    _publish_checkpoint("--only", "reMarkable", "--only", "Markdown")
+    _publish_checkpoint("reMarkable", "Markdown")
+
+
+def _transcribe_sources(
+    include_remarkable: bool, include_google_drive: bool
+) -> int:
+    """Run PDF transcription in-process."""
+    environment = os.environ
+    google_drive_subdir = Path(
+        environment.get("GOOGLE_DRIVE_OUTPUT_DIR") or "GoogleDrive"
+    )
+    remarks_output = _runner_temp() / "remarks-output"
+    return transcribe_pdf_sources(
+        REPOSITORY_ROOT / google_drive_subdir,
+        REPOSITORY_ROOT / "reMarkable",
+        remarks_output if remarks_output.is_dir() else None,
+        REPOSITORY_ROOT / "Markdown",
+        environment.get("GEMINI_API_KEY", ""),
+        environment.get("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL,
+        include_remarkable=include_remarkable,
+        include_google_drive=include_google_drive,
+    )
 
 
 def transcribe_changed_sources() -> None:
@@ -475,27 +485,15 @@ def transcribe_changed_sources() -> None:
         print("No changed sources or pending transcriptions; skipping Gemini.")
         return
 
-    remarks_output = _runner_temp() / "remarks-output"
-    remarks_output.mkdir(parents=True, exist_ok=True)
-
-    transcription_arguments = [
-        "--remarkable-dir",
-        "reMarkable",
-        "--remarks-dir",
-        str(remarks_output),
-        "--output-dir",
-        "Markdown",
-    ]
-    if not remarkable_enabled or not remarkable_changed:
-        transcription_arguments.append("--skip-remarkable")
-    if not google_drive_enabled or not google_drive_changed:
-        transcription_arguments.append("--skip-google-drive")
     try:
-        _run_script("transcribe_pdfs.py", *transcription_arguments)
+        _transcribe_sources(
+            include_remarkable=remarkable_enabled and remarkable_changed,
+            include_google_drive=google_drive_enabled and google_drive_changed,
+        )
     except Exception as error:
         if environment.get("OUTPUT_GITHUB_REPOSITORY", "").strip():
             try:
-                _publish_checkpoint("--only", "Markdown")
+                _publish_checkpoint("Markdown")
             except Exception as checkpoint_error:
                 error.add_note(
                     "Also failed to checkpoint partial Gemini progress to GitHub: "
@@ -519,30 +517,24 @@ def publish_changed_outputs() -> None:
     if not remarkable_changed and not google_drive_changed:
         if force_publish:
             print("Publishing all output folders as requested by the manual run.")
-            _run_script("publish_outputs.py")
+            _publish_archive(environment)
         else:
             print("No changed outputs; skipping publication.")
         return
 
     if force_publish:
-        _run_script("publish_outputs.py")
+        _publish_archive(environment)
         return
 
-    changed_directories = []
+    changed_directories: list[Path] = []
     if remarkable_changed:
-        changed_directories.extend(("Raw", "reMarkable"))
+        changed_directories.extend((Path("Raw"), Path("reMarkable")))
     if google_drive_changed:
         changed_directories.append(
             Path(environment.get("GOOGLE_DRIVE_OUTPUT_DIR") or "GoogleDrive")
-            .as_posix()
         )
-    changed_directories.append("Markdown")
-    publish_arguments = [
-        value
-        for directory in changed_directories
-        for value in ("--only", directory)
-    ]
-    _run_script("publish_outputs.py", *publish_arguments)
+    changed_directories.append(Path("Markdown"))
+    _publish_archive(environment, only=tuple(changed_directories))
 
 
 def process_and_publish() -> None:
@@ -575,8 +567,10 @@ def main() -> None:
             publish_changed_outputs()
         else:
             process_and_publish()
-    except WorkflowConfigurationError as error:
-        raise SystemExit(str(error)) from error
+    except (WorkflowConfigurationError, ValueError, RuntimeError) as error:
+        if isinstance(error, WorkflowConfigurationError):
+            raise SystemExit(str(error)) from error
+        raise
 
 
 if __name__ == "__main__":

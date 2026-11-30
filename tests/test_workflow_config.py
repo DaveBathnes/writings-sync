@@ -60,8 +60,8 @@ class WorkflowConfigurationTests(unittest.TestCase):
 
         yaml.safe_load(workflow)
 
-    def test_remarks_image_cache_restores_before_render_and_saves_after_build(self):
-        """Reuse the built renderer image instead of invoking Nix each changed run."""
+    def test_remarks_image_cache_skips_nix_on_cache_hit_and_saves_after_build(self):
+        """Reuse the built renderer image and skip Nix setup when cached."""
         workflow = (
             Path(__file__).parents[1]
             / ".github"
@@ -85,13 +85,18 @@ class WorkflowConfigurationTests(unittest.TestCase):
         image_restore_step = workflow.split(
             "      - name: Restore Remarks Docker image", maxsplit=1
         )[1].split("      - name:", maxsplit=1)[0]
+        nix_setup_step = workflow.split(
+            "      - name: Set up Nix for Remarks", maxsplit=1
+        )[1].split("      - name:", maxsplit=1)[0]
+        nix_cache_step = workflow.split(
+            "      - name: Cache Nix build outputs", maxsplit=1
+        )[1].split("      - name:", maxsplit=1)[0]
 
+        self.assertLess(image_restore, nix_setup)
         self.assertLess(nix_setup, cache_setup)
         self.assertLess(cache_setup, render_notes)
-        self.assertLess(image_restore, render_notes)
         self.assertLess(render_notes, image_save)
         self.assertLess(image_save, transcribe_notes)
-        self.assertLess(render_notes, transcribe_notes)
         self.assertLess(transcribe_notes, publish_notes)
         self.assertEqual(
             workflow.count("${{ runner.temp }}/remarks-image.tar"), 2
@@ -112,9 +117,12 @@ class WorkflowConfigurationTests(unittest.TestCase):
         self.assertIn("uses: actions/cache/restore@v4", image_restore_step)
         self.assertIn("continue-on-error: true", image_restore_step)
         self.assertIn(
-            "if: env.REMARKABLE_RENDER_REQUIRED == 'true'\n"
-            "        uses: DeterminateSystems/magic-nix-cache-action@",
-            workflow,
+            "steps.remarks-image-cache.outputs.cache-hit != 'true'",
+            nix_setup_step,
+        )
+        self.assertIn(
+            "steps.remarks-image-cache.outputs.cache-hit != 'true'",
+            nix_cache_step,
         )
 
     def test_rmapi_binary_is_cached_and_go_is_only_installed_on_cache_miss(self):

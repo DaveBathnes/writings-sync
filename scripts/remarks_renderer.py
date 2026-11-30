@@ -8,6 +8,12 @@ import logging
 import os
 from pathlib import Path
 
+DEVICE_CODE_MAP = {
+    "PAPER_PRO": "RMPP",
+    "PAPER_PRO_MOVE": "RMPPM",
+    "PAPER_PURE": "RMPPURE",
+}
+
 
 def _is_typed_only(document_type: str, pages: list[dict]) -> bool:
     """Return true only for notebooks with typed text and no page-layer content."""
@@ -28,8 +34,7 @@ def _render_typed_paragraph(paragraph, paragraph_style) -> str:
         if segment.formatting.italic:
             text = f"_{text}_"
         segments.append(text)
-    content = "".join(segments)
-    content = content.strip()
+    content = "".join(segments).strip()
     style = paragraph.style.legacy_style.value
     if style == paragraph_style.HEADING:
         return f"## {content}"
@@ -49,8 +54,8 @@ def _typed_text_payload(input_directory: Path) -> dict | None:
     """Read native typed paragraphs and identify documents that need no PDF."""
     try:
         import pylibrm_lines
-        from remarks.Document import Document
         from pylibrm_lines.text import ParagraphStyle
+        from remarks.Document import Document
         from rm_api.models import LocalDocument
     except ImportError:
         return None
@@ -111,8 +116,27 @@ def _typed_text_payload(input_directory: Path) -> dict | None:
     }
 
 
+def render_document(input_dir: Path, output_dir: Path, device: str, run_remarks_fn) -> None:
+    """Extract native typed text and render PDF/Markdown output for one document."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    typed_text = _typed_text_payload(input_dir)
+    if typed_text:
+        suffix = ".typed-only.json" if typed_text["typed_only"] else ".typed-text.json"
+        marker = output_dir / f"{typed_text['document_id']}{suffix}"
+        marker.write_text(
+            json.dumps(typed_text, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        if typed_text["typed_only"]:
+            print(f"Using native Markdown for typed-only notebook {typed_text['title']}.")
+            return
+
+    profile = DEVICE_CODE_MAP[device]
+    run_remarks_fn(input_dir, output_dir, device=profile)
+
+
 def main() -> None:
-    """Use selected device profiles and bypass PDF rendering for typed-only notes."""
+    """Use selected device profiles and render one document or a JSON batch."""
     os.environ.setdefault("XDG_CACHE_HOME", "/tmp/.cache")
     Path(os.environ["XDG_CACHE_HOME"]).mkdir(parents=True, exist_ok=True)
 
@@ -126,36 +150,37 @@ def main() -> None:
     )
 
     parser = argparse.ArgumentParser()
-    parser.add_argument("input_dir", type=Path)
-    parser.add_argument("output_dir", type=Path)
+    parser.add_argument("--batch", type=Path, help="JSON list of render jobs.")
+    parser.add_argument("input_dir", type=Path, nargs="?")
+    parser.add_argument("output_dir", type=Path, nargs="?")
     parser.add_argument(
         "device",
-        choices=("PAPER_PRO", "PAPER_PRO_MOVE", "PAPER_PURE"),
+        nargs="?",
+        choices=tuple(DEVICE_CODE_MAP),
     )
     args = parser.parse_args()
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-
-    typed_text = _typed_text_payload(args.input_dir)
-    if typed_text:
-        suffix = ".typed-only.json" if typed_text["typed_only"] else ".typed-text.json"
-        marker = args.output_dir / f"{typed_text['document_id']}{suffix}"
-        marker.write_text(
-            json.dumps(typed_text, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-        if typed_text["typed_only"]:
-            print(f"Using native Markdown for typed-only notebook {typed_text['title']}.")
-            return
 
     from remarks import run_remarks
 
-    profile = {
-        "PAPER_PRO": "RMPP",
-        "PAPER_PRO_MOVE": "RMPPM",
-        "PAPER_PURE": "RMPPURE",
-    }[args.device]
     logging.basicConfig(format="%(message)s", level="INFO")
-    run_remarks(args.input_dir, args.output_dir, device=profile)
+
+    if args.batch is not None:
+        jobs = json.loads(args.batch.read_text(encoding="utf-8"))
+        for job in jobs:
+            device = job["device"]
+            if device not in DEVICE_CODE_MAP:
+                raise ValueError(f"Unsupported device profile in batch: {device!r}")
+            render_document(
+                Path(job["input_dir"]),
+                Path(job["output_dir"]),
+                device,
+                run_remarks,
+            )
+        return
+
+    if args.input_dir is None or args.output_dir is None or args.device is None:
+        parser.error("Provide either --batch MANIFEST or input_dir output_dir device.")
+    render_document(args.input_dir, args.output_dir, args.device, run_remarks)
 
 
 if __name__ == "__main__":

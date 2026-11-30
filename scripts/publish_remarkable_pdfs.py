@@ -8,15 +8,15 @@ import re
 import shutil
 from pathlib import Path
 
+if __package__:
+    from .common import safe_component
+else:
+    from common import safe_component
 
-def _safe_component(value: str) -> str:
-    """Make generated note names safe on Windows and POSIX filesystems."""
-    value = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", value).strip().rstrip(".")
-    if not value or value in {".", ".."}:
-        value = "untitled"
-    if re.fullmatch(r"(?i)(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", value):
-        value = f"_{value}"
-    return value
+
+def _is_list_item(paragraph: str) -> bool:
+    """Recognize common Markdown list markers, including indented sub-items."""
+    return bool(re.match(r"\s*(?:[-*+]\s|\d+[.)]\s)", paragraph))
 
 
 def format_typed_pages(pages: list) -> str:
@@ -43,19 +43,12 @@ def format_typed_pages(pages: list) -> str:
                 else "\n\n"
             )
             section += f"{separator}{paragraph}"
-        if len(pages) > 1:
-            section = f"## Page {page.get('page', '?')}\n\n{section}"
         page_sections.append(section)
 
-    body = "\n\n---\n\n".join(page_sections)
+    body = "\n\n".join(page_sections)
     if not body:
         raise ValueError("Typed reMarkable note has no readable text.")
     return body
-
-
-def _is_list_item(paragraph: str) -> bool:
-    """Recognize common Markdown list markers, including indented sub-items."""
-    return bool(re.match(r"\s*(?:[-*+]\s|\d+[.)]\s)", paragraph))
 
 
 def _format_typed_note(payload: dict) -> str:
@@ -68,19 +61,25 @@ def _format_typed_note(payload: dict) -> str:
         f"title: {json.dumps(title, ensure_ascii=False)}\n"
         "source: reMarkable\n"
         f"pages: {len(pages)}\n"
+        "generated_by: writings-sync (edits may be overwritten)\n"
         "---\n\n"
-        "> [!WARNING] **Do not edit this generated file**\n"
-        "> Update the typed text on your reMarkable device; a later sync may overwrite edits here.\n\n"
         f"# {title}\n\n{body}\n"
     )
 
 
 def publish_fallback_pdfs(
-    remarks_dir: Path, pdf_dir: Path, markdown_dir: Path | None = None
+    remarks_dir: Path,
+    pdf_dir: Path,
+    markdown_dir: Path | None = None,
+    overwrite_pdfs: bool = False,
 ) -> int:
-    """Copy fallback PDFs and publish typed-only notes without generating PDFs."""
+    """Copy rendered PDFs, persist sidecars, and publish typed-only Markdown notes."""
     if not remarks_dir.is_dir():
         return 0
+
+    sidecar_root = (
+        markdown_dir / ".remarkable-typed-text" if markdown_dir is not None else None
+    )
 
     typed_only_markers = sorted(
         path
@@ -89,7 +88,7 @@ def publish_fallback_pdfs(
     )
     for marker in typed_only_markers:
         payload = json.loads(marker.read_text(encoding="utf-8"))
-        title = _safe_component(
+        title = safe_component(
             str(payload.get("title") or marker.name.removesuffix(".typed-only.json"))
         )
         relative_parent = marker.relative_to(remarks_dir).parent
@@ -99,20 +98,27 @@ def publish_fallback_pdfs(
             note_path = markdown_dir / "reMarkable" / relative_parent / f"{title}.md"
             note_path.parent.mkdir(parents=True, exist_ok=True)
             note_path.write_text(_format_typed_note(payload), encoding="utf-8")
-
-    if markdown_dir is not None:
-        for marker in sorted(
-            path
-            for path in remarks_dir.rglob("*.typed-text.json")
-            if path.is_file() and not path.is_symlink()
-        ):
-            target = markdown_dir / ".remarkable-typed-text" / marker.relative_to(remarks_dir)
+        if sidecar_root is not None:
+            target = sidecar_root / marker.relative_to(remarks_dir)
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(marker, target)
 
+    if sidecar_root is not None:
+        for pattern in ("*.typed-text.json", "*.md"):
+            for sidecar in sorted(
+                path
+                for path in remarks_dir.rglob(pattern)
+                if path.is_file() and not path.is_symlink()
+            ):
+                target = sidecar_root / sidecar.relative_to(remarks_dir)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(sidecar, target)
+
     copied = 0
     for source in sorted(
-        path for path in remarks_dir.rglob("*") if path.is_file() and path.suffix.casefold() == ".pdf"
+        path
+        for path in remarks_dir.rglob("*")
+        if path.is_file() and path.suffix.casefold() == ".pdf"
     ):
         name = source.name
         if name.casefold().endswith(" _remarks.pdf"):
@@ -123,7 +129,7 @@ def publish_fallback_pdfs(
             continue
         target_name = name[: -len(suffix)] + ".pdf"
         target = pdf_dir / source.relative_to(remarks_dir).with_name(target_name)
-        if target.exists():
+        if target.exists() and not overwrite_pdfs:
             continue
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, target)
@@ -132,21 +138,25 @@ def publish_fallback_pdfs(
 
 
 def main() -> None:
-    """Parse source and destination directories and publish fallback PDFs."""
+    """Parse source and destination directories and publish Remarks outputs."""
     parser = argparse.ArgumentParser()
     parser.add_argument("remarks_dir", type=Path)
     parser.add_argument("pdf_dir", type=Path)
     parser.add_argument("markdown_dir", type=Path, nargs="?")
     args = parser.parse_args()
-    typed_only_count = sum(
-        1
-        for path in args.remarks_dir.rglob("*.typed-only.json")
-        if path.is_file() and not path.is_symlink()
-    ) if args.remarks_dir.is_dir() else 0
+    typed_only_count = (
+        sum(
+            1
+            for path in args.remarks_dir.rglob("*.typed-only.json")
+            if path.is_file() and not path.is_symlink()
+        )
+        if args.remarks_dir.is_dir()
+        else 0
+    )
     copied = publish_fallback_pdfs(args.remarks_dir, args.pdf_dir, args.markdown_dir)
     print(
         f"Published {typed_only_count} typed-only Markdown note(s) and "
-        f"{copied} fallback PDF(s)."
+        f"{copied} rendered PDF(s)."
     )
 
 

@@ -1,86 +1,82 @@
 # writings-sync
 
-Turn notes from a Google Drive folder (such as Boox PDFs) and reMarkable Cloud into Markdown and PDFs. GitHub Actions checks for changes every 30 minutes and sends the results to the storage locations you choose. This repository stores the processor code, not your notes.
+Automatically sync handwritten and typed notes from **Google Drive** (such as Onyx Boox exports) and **reMarkable Connect** into clean **Markdown** and **PDFs**. GitHub Actions checks for updates every 30 minutes and publishes results to your chosen storage destinations—this repository contains only processor code, never your personal notes.
 
-## Get started
+```mermaid
+flowchart LR
+    GD["Google Drive / Boox<br/>(PDFs)"] --> Sync["1. Sync"]
+    RM["reMarkable Connect<br/>(.rmdoc)"] --> Sync
+    Sync --> Render["2. Render<br/>(Remarks PDF & Typed Text)"]
+    Render --> Transcribe["3. Transcribe<br/>(Gemini Markdown)"]
+    Transcribe --> GH["Private GitHub Repo<br/>(Primary Checkpoint)"]
+    Transcribe --> Cloud["Google Drive / OneDrive<br/>(rclone Mirror)"]
+```
 
-### You need
+## Features
 
-- Python 3.10 or newer ([download](https://www.python.org/downloads/)).
-- [GitHub CLI](https://cli.github.com/). On Windows: `winget install --id GitHub.cli --exact`.
-- [rclone](https://rclone.org/install/) if you want Google Drive or OneDrive for output. On Windows: `winget install --id Rclone.Rclone --exact`.
+- **Incremental end-to-end:** Only new or modified source files are downloaded, unpacked, rendered, and sent to Gemini.
+- **Native + handwritten Markdown:** Typed-only reMarkable notebooks convert directly to clean Markdown without redundant PDFs; mixed and handwritten pages pair faithful Gemini transcriptions with embedded page images.
+- **Multi-tablet deduplication:** Automatically picks the newest note across per-device Boox folders and deduplicates moved or renamed reMarkable notes by document UUID.
+- **Resilient checkpointing:** Commits raw sources, rendered PDFs, and page-by-page Gemini progress to a private GitHub archive so interrupted runs resume without redoing work.
 
-### Set it up
+---
 
-1. Fork this repository, enable GitHub Actions, and clone your fork.
-2. In the cloned folder, run the setup wizard:
+## Quick Start
 
+### Prerequisites
+
+- **Python 3.10+** ([download](https://www.python.org/downloads/))
+- **GitHub CLI (`gh`)** ([install](https://cli.github.com/)) — Windows: `winget install --id GitHub.cli --exact`
+- **`rclone`** *(only if publishing to Google Drive or OneDrive)* ([install](https://rclone.org/install/)) — Windows: `winget install --id Rclone.Rclone --exact`
+
+### Setup in 4 Steps
+
+1. **Fork & clone:** Fork this repository, enable **GitHub Actions** in your fork, and clone it locally.
+2. **Run the setup wizard:**
    ```powershell
+   # Windows
    py scripts/configure_secrets.py
+
+   # macOS / Linux
+   python3 scripts/configure_secrets.py
    ```
+3. **Select sources & outputs:** Follow the prompts to connect Google Drive and/or reMarkable, enter a Gemini API key, and configure at least one destination (a **private GitHub repository** is recommended as the primary output). Review the summary and type `APPLY`.
+4. **Start the first sync:** In your fork on GitHub, open **Actions → writings-sync → Run workflow**. Scheduled runs execute every 30 minutes thereafter.
 
-   On macOS or Linux, use `python3 scripts/configure_secrets.py`.
-   If you already have an rclone config, pass its path to skip the interactive rclone setup: `py scripts/configure_secrets.py --rclone-config "C:\path\to\rclone.conf"` on Windows, or `python3 scripts/configure_secrets.py --rclone-config /path/to/rclone.conf` on macOS or Linux. The wizard validates the file with rclone and includes only the remotes you select. When Google Drive and OneDrive are both selected, you can choose guided Google OAuth; the wizard adds it to a temporary copy of the supplied config and leaves the original file untouched.
-3. Choose one or both sources and at least one output. Choose a private GitHub repository as the primary output if you want source files and processing checkpoints safely saved before rendering or Gemini; cloud destinations can be selected as additional copies. The wizard signs in to GitHub CLI if needed, opens setup pages, and explains what credentials to provide. On repeat setup, it offers to reuse an existing reMarkable device token and Gemini API key. Review the secrets it will change; secrets not listed are left untouched. Type `APPLY` to save the listed changes to your fork.
-4. In GitHub, open **Actions → writings-sync → Run workflow** to start the first sync. Later runs are scheduled every 30 minutes, though GitHub may start them late.
+> [!TIP]
+> Need to update just one setting later (such as your Drive source URL or OAuth output token) or pass an existing `rclone.conf`? See the [Setup Guide](docs/setup.md#updating-existing-credentials).
 
-For a one-off correction, you do not need to rerun the full setup. To fix a Google Drive source folder, run `py scripts/configure_secrets.py --update-google-drive-folder` (or `python3 scripts/configure_secrets.py --update-google-drive-folder` on macOS/Linux) from your fork's clone. Paste the folder's full browser URL when prompted; this updates only the `GOOGLE_DRIVE_FOLDER_ID` Actions secret and leaves all other secrets unchanged.
+---
 
-To repair a Google Drive output, run `py scripts/configure_secrets.py --update-google-drive-output` on Windows or `python3 scripts/configure_secrets.py --update-google-drive-output` on macOS/Linux. The wizard opens Google's sign-in page (or shows a link to open): sign in with the account that can edit your output folder. Google will ask you to let rclone access Drive so the workflow can upload files; review the permission request before approving. Type your password only on Google's page; the wizard never asks for or sees it. Then enter the Drive folder name or path (for example, `Writings`), or leave it blank to use the top level of My Drive. Review the two secrets shown and type `APPLY` to save them. You do not need to configure an rclone remote or provide a config-file path if Google Drive is your only cloud output. Because `RCLONE_CONFIG_CONTENT` is shared by all cloud outputs, this one-provider repair is refused if a OneDrive output is already configured; use the full setup and select every configured cloud destination. When prompted, choose guided Google OAuth; if you supply `--rclone-config`, OAuth is added to a temporary copy, otherwise the wizard starts an rclone menu with the OAuth remote already configured so you can add OneDrive. This changes the shared rclone config while leaving source, reMarkable, and Gemini credentials untouched. For My Drive, use the Google sign-in rather than a service account, which has no storage quota there. A service account can be used with a Google Workspace Shared Drive or domain-wide delegation.
+## Output Folder Layout
 
-The wizard does not create accounts or grant access for you. It sends credentials to GitHub as Actions secrets and does not save them in your local checkout. GitHub does not reveal saved secret values, so the wizard can keep existing credentials without reading them. Secrets omitted from a setup run are no longer deleted; remove one manually from **Settings → Secrets and variables → Actions** if you intentionally want to delete it. Check the repository and secret list before typing `APPLY`.
+Managed folders are written to the root of your private GitHub archive repository and/or inside your configured Google Drive / OneDrive output folder:
 
-## Sources
+| Folder | Contents | Deletion Policy |
+| :--- | :--- | :--- |
+| `Raw/reMarkable/` | Incremental `.rmdoc` archive from reMarkable Connect | Non-deleting archive |
+| `GoogleDrive/` *(or `Boox/`)* | Latest deduplicated PDFs synced from Google Drive | Mirrors source moves/removals in GitHub; copy-only in cloud |
+| `reMarkable/` | Rendered PDFs preserving your reMarkable folder tree | Deduplicated by document UUID; omits typed-only notes |
+| `Markdown/` | Generated `.md` notes and `assets/` page images | Mirrors active notes in GitHub; copy-only in cloud |
 
-### Google Drive (for example, Boox)
+---
 
-The source is a Drive folder containing PDFs. Create a Google Cloud project, enable the Google Drive API, and create a service account with a JSON key. Share only the source folder with the service account as **Viewer**. When prompted, open your source folder in Google Drive and paste its full URL from the browser address bar (for example, `https://drive.google.com/drive/folders/1AbC...`); the wizard extracts the folder ID for you. The folder's display name (for example, `onyx`) is not its ID. Keep the device-folder setting at `1` for Boox's usual per-device folders; the newest copy of each note is selected. The archive folder is named `GoogleDrive` by default; you can choose `Boox` instead. If you already saved a folder name or the wrong link, update only `GOOGLE_DRIVE_FOLDER_ID` using the one-off command above. If a workflow reports a Drive 404, verify the folder URL and that the source folder is shared with the service account.
+## Documentation
 
-### reMarkable Cloud
+- **[Setup Guide](docs/setup.md)** — Detailed walkthrough for Google Drive service accounts, reMarkable pairing, private GitHub archives, OAuth vs. Shared Drives, and targeted secret updates.
+- **[Configuration Reference](docs/configuration.md)** — All GitHub Actions secrets, repository variables, reMarkable hardware profiles (`Paper Pro`, `Paper Pro Move`, `Paper Pure`), and Gemini rate-limit settings.
+- **[Architecture & Troubleshooting](docs/architecture.md)** — Pipeline stages, incremental caching/checkpointing internals, module map, and common error fixes.
 
-No local `rmapi` installation or Go build is needed. The first setup opens the reMarkable sign-in page and exchanges your one-time device code for a device token. On later setup runs, the wizard reuses that saved token by default, so it does not add another device integration; choose not to reuse it only when you intend to register a replacement. Each workflow run uses the token to obtain a fresh, short-lived session token, so you don't need to supply or refresh one yourself. The workflow caches the `rmapi` executable, so Go setup and compilation are needed only on a cache miss. All reMarkable PDFs use the open-source [Remarks](https://github.com/Scrybbling-together/remarks) renderer; no plugin account, token file, or Node setup is required. Remarks also extracts typed text, tags, and highlights. The workflow unpacks downloaded `.rmdoc` archives into the Xochitl-compatible layout Remarks expects; no manual unpacking is needed. Each document is staged with only its own page files before rendering, avoiding cross-document page lookups. The renderer is pinned to the current upstream Remarks revision and uses a compatible Nixpkgs revision with GLIBC 2.44 for its current native dependencies. When a changed reMarkable source needs rendering, GitHub Actions restores and saves the complete built Remarks Docker image, so later render runs reuse it without repeating the Nix build. The cache key is tied to the pinned renderer and Nixpkgs revisions plus the image's fontconfig build profile, not unrelated pipeline code; Nix's store cache remains available as a cold-cache fallback.
+---
 
-Remarks' upstream renderer currently defines profiles only for reMarkable 2 (`RM2`) and Paper Pro (`RMPP`), and the downloaded document metadata does not reliably identify the hardware model. This workflow adds Paper Pro Move and Paper Pure profiles. In **Settings → Secrets and variables → Actions → Variables**, optionally set `REMARKABLE_DEFAULT_DEVICE` to `Paper Pro`, `Paper Pro Move`, or `Paper Pure` (defaults to Paper Pro). For a mixed-device account, `REMARKABLE_DEVICE_MAP` can be a JSON object mapping document IDs—the UUIDs in filenames such as `Raw/reMarkable/<document-id>.metadata`—to those profile names, for example `{"<document-id>": "Paper Pro Move"}`. Per-document entries override the default. This selection only affects notebook pages without an attached PDF; pages with a backing PDF use that PDF's dimensions.
+## Local Checks
 
-The workflow has separate sync, render, Gemini transcription, and publish stages. When a private GitHub output repository is configured, changed source archives (`Raw` and/or the Google Drive archive) and the transcription checkpoint are committed there immediately after download, before rendering or Gemini. After a successful reMarkable render, those PDFs and a render-complete marker are committed to GitHub before Gemini, so a later retry can skip Nix and reuse the PDFs. Each completed Gemini page is saved in the transcription cache; if a Gemini request fails, the partial Markdown cache is checkpointed to GitHub before the error is re-raised, allowing the next run to resume at the first unfinished page. Cloud destinations are copied during the final publish stage, after processing; a cloud upload problem therefore cannot prevent GitHub checkpoints. On restore, GitHub is authoritative and cloud destinations only fill folders missing there; if one of those cloud restores fails, the workflow warns and continues using GitHub/current workspace data. If GitHub output is not configured, the selected cloud destinations remain the only checkpoint target and restore failures remain fatal.
+Install dependencies and run the unit test suite (no live cloud or paid Gemini calls are made):
 
-Rendering warnings are not all equivalent to a failed run. `Unknown template name` means the source uses a template name not recognized by the renderer; handwriting rendering can continue, but check whether the expected page background is present. `Some data has not been read` or `Unknown block type` means an upstream parser encountered document-format data it does not understand; it continued in permissive mode, but inspect the affected document's output for missing content. `Chrome/Chromium not found` means Remarks selected its Cairo conversion fallback; this completed in the captured run. Its Fontconfig errors came from the container lacking a configured fonts file and writable cache; the build now supplies a Nix-generated config over RMC's bundled fonts and points the cache at a writable temporary directory. The old run's fatal error was Gemini's HTTP 503 overload response, not the renderer; that failure is now retried and checkpointed rather than losing all progress. The `Published ... fallback PDF(s)` line is an informational count of PDFs copied from Remarks; these are now the only reMarkable PDF output.
-
-Scheduled runs still check the configured sources for changes. For reMarkable, the workflow restores the existing `Raw/reMarkable` snapshot and runs `rmapi mget -i` against it, allowing rmapi to download only new or modified exports instead of redownloading the whole collection. Previously downloaded exports are retained if removed from reMarkable Cloud, so `Raw/reMarkable` is an archive rather than an exact deletion mirror. Google Drive is checked from its file listing and downloads only changed PDFs. With no source changes or pending work, the workflow skips rendering, transcription, publishing, and (when GitHub already has every managed folder) rclone installation; source listings and GitHub checkpoint restoration still take some time, so a no-op run is not literally zero-work. When GitHub output is configured, it is restored first and is the authoritative copy; a configured cloud output is only used to bootstrap folders that are not yet present in GitHub. Changed source archives and rendered PDFs are checkpointed to GitHub as their stages finish, then changed folders are copied to all configured destinations after transcription. A manual **Run workflow** also publishes all folders and installs rclone when needed, which is useful when adding or changing an output destination.
-
-## Where results go
-
-Choose one or more destinations:
-
-- **Google Drive:** for a personal **My Drive** destination, the wizard opens Google's sign-in page and prepares the rclone connection for you. Sign in with an account that can edit the output folder and approve access; enter your password only on Google's page. Service accounts have no storage quota for ordinary My Drive uploads, so sharing a My Drive output folder with one as **Editor** does not make uploads work. Use a service account only when the destination is a Google Workspace Shared Drive (with the account added to it) or when Workspace domain-wide delegation is configured. The Google Drive source reader can still use its separate read-only service account; its credentials are not the output identity.
-- **OneDrive:** choose OneDrive as the storage type in rclone and follow its sign-in prompts.
-- When only Google Drive is selected, the wizard handles OAuth setup automatically. If you select both Google Drive and OneDrive, the wizard offers guided OAuth for Google; it seeds a temporary config that you can use to configure OneDrive, or merges OAuth into a temporary copy of a supplied `--rclone-config` file. Choose the standard rclone configuration option instead if you need a service account, a preconfigured Google remote, or another setup method.
-- **Private GitHub repository (recommended primary output):** create a separate private repository with an initial commit (for example, a README), then create a fine-grained token limited to that repository, with **Contents: read and write** permission. Enter it as `owner/my-writings`; the managed folders are stored at the repository root. The workflow checkpoints raw sources and rendered PDFs here before requesting Gemini, and restores from it first on the next run.
-
-The managed folders (`Raw`, `reMarkable`, `Markdown`, and your Google Drive archive folder) are placed inside each selected cloud output folder, or at the root of the GitHub output repository. Cloud publishing only adds and updates files; it never deletes files from Google Drive or OneDrive. If a source note is moved or deleted, its old cloud output can remain and may be removed manually if you want. Keep cloud output folders separate from source folders to avoid adding generated files to your sources. The GitHub output repository remains synchronized: removed files under its managed folders are removed there, while files outside those folders are retained. The processor repository itself is read-only to the workflow; it does not store or publish your notes.
-
-For rclone Google Drive remotes that use a service account, the setup wizard embeds the key in the Actions configuration so the workflow does not depend on a local credentials-file path. This portability does not add Drive storage quota: an upload that fails with `storageQuotaExceeded` requires switching a My Drive output remote to OAuth or targeting a Shared Drive. The workflow now reports this specific failure with the recovery options above.
-
-## Transcription and privacy
-
-New or changed PDFs are sent to Google's Gemini service for transcription. Unchanged files use their saved transcription, avoiding repeat AI requests. The default model is `gemini-4-hydrogen`; set the optional `GEMINI_MODEL` Actions secret to use a different model. Requests are sent sequentially with a 12-second minimum gap by default (about 5 requests per minute), including retries. Transient failures are retried for up to five attempts, with retry delays doubling from 10 seconds (10, 20, 40, then 80 seconds); longer retry delays supplied by Google are respected, and completed pages are checkpointed. Google quotas vary by model and project tier; the active limits are shown in [Google AI Studio](https://ai.google.dev/gemini-api/docs/rate-limits), and published capacity is not guaranteed. To use a different minimum gap, set the optional `GEMINI_MIN_REQUEST_INTERVAL_SECONDS` repository Actions variable to a positive number of seconds (for example, `30` for at most 2 requests per minute). Choose a gap that stays below your model's active RPM quota; spacing does not guarantee staying within token, daily, spend, or other project usage limits. Review Google's terms before sending sensitive notes.
-
-Results include source archives, Remarks-rendered reMarkable PDFs, and Markdown files using each original document name with a `.md` extension. The `reMarkable` output preserves the folders from the original reMarkable archive. Markdown quality is the priority: typed-only notebooks are formatted directly from their native text into separate paragraphs, headings, lists, and emphasis, without a redundant PDF; the generated-file warning appears before the title. For mixed handwritten and typed notebooks, native typed paragraphs retain their original paragraph breaks and structure, while Gemini transcribes the handwriting. For Google Drive PDFs, Gemini transcribes meaningful printed and handwritten content. The transcription instructions prioritize faithful wording, natural paragraph breaks, and structure that is visibly present; each transcribed page is paired with its source-page image for review. The Google Drive archive folder is `GoogleDrive` by default, or the name you selected in the wizard.
-
-## Local checks
-
-Install dependencies with `python -m pip install -r requirements.txt`, then run `python -m unittest discover -s tests -v`. The tests focus on externally visible contracts and failure recovery: source snapshots must be published before expensive work, transient Gemini failures must retry, and a later run must reuse completed page text and continue at the failed page. These tests are valuable because they reproduce the lost-work failure deterministically without making paid Gemini calls or touching real cloud folders. They do not prove that every reMarkable file format renders correctly; that requires checking real output (especially pages that emitted parser/template warnings) in the next workflow run.
-
-## Code layout
-
-The scripts at the top of `scripts/` remain the visible process stages and command-line entry points: `run_pipeline.py` coordinates the workflow, `sync_google_drive.py` collects source PDFs, `transcribe_pdfs.py` manages page transcription and Markdown output, and `publish_outputs.py` restores and publishes archive folders. Provider operations live in `scripts/integrations/` so the workflow stages can call them without embedding API or transport details:
-
-- `google_drive.py` lists and downloads source PDFs through the read-only Google Drive API.
-- `rclone.py` validates cloud remotes and restores or copies outputs to Google Drive and OneDrive. Cloud output uses copy-only behavior; GitHub output remains in `publish_outputs.py`.
-- `remarkable.py` handles rmapi setup/download and Remarks image build, cache, and rendering.
-- `gemini.py` owns the Gemini client, transcription prompt, request pacing, and transient-error retry policy.
-
-Tests are grouped by their stage or provider boundary (for example, `test_sync_google_drive.py`, `test_backup_cloud.py`, `test_run_pipeline.py`, and `test_transcribe_pdfs.py`) and exercise observable behavior such as requests, commands, checkpoint files, and failure recovery rather than merely checking implementation text.
+```bash
+python -m pip install -r requirements.txt
+python -m unittest discover -s tests -v
+```
 
 ## License
 

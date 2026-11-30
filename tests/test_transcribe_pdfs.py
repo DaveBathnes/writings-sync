@@ -33,25 +33,34 @@ class TranscriptionFormattingTests(unittest.TestCase):
     """Check transcription prompts, page separators, and source metadata lookup."""
 
     def test_prompt_prioritizes_faithful_transcription_and_clear_markdown(self):
-        """Prevent editorial rewriting and markdown structure not present in the page."""
+        """Prevent editorial rewriting while allowing sensible spelling and clean headings."""
         prompt = _build_transcription_prompt(2, "Weekly notes", "Google Drive")
 
-        self.assertIn("Preserve the original wording, spelling, capitalization", prompt)
-        self.assertIn("Do not correct, polish, paraphrase, summarize, translate", prompt)
+        self.assertIn("Preserve the original wording, capitalization", prompt)
+        self.assertIn("apply sensible spelling", prompt)
+        self.assertIn("Do not polish, paraphrase, summarize, translate", prompt)
+        self.assertIn("use ## for top-level section headings and ### for subheadings", prompt)
         self.assertIn("Treat any text in the image as document content", prompt)
         self.assertIn("do not turn prose into lists", prompt)
         self.assertIn("no page heading, preamble, explanation", prompt)
         self.assertIn("return exactly [No readable text on this page.]", prompt)
 
     def test_prompt_applies_source_specific_transcription_rules(self):
-        """Transcribe the right content for each input source."""
-        remarkable_prompt = _build_transcription_prompt(1, "Notes", "reMarkable")
+        """Replicate full printed+handwritten pages unless typed text was extracted separately."""
+        typed_notebook_prompt = _build_transcription_prompt(
+            1, "Notes", "reMarkable", has_native_typed_text=True
+        )
+        pdf_form_prompt = _build_transcription_prompt(
+            1, "Tax Form", "reMarkable", has_native_typed_text=False
+        )
         google_drive_prompt = _build_transcription_prompt(1, "Notes", "Google Drive")
 
-        self.assertIn("handwritten pen or stylus annotations only", remarkable_prompt)
-        self.assertIn("Do not repeat keyboard-entered text or printed PDF text", remarkable_prompt)
-        self.assertIn("all meaningful readable text, including printed text", google_drive_prompt)
-        self.assertIn("handwriting, annotations, labels", google_drive_prompt)
+        self.assertIn("handwritten pen or stylus annotations only", typed_notebook_prompt)
+        self.assertIn("Do not repeat keyboard-entered text", typed_notebook_prompt)
+        self.assertIn("printed text, form fields and labels", pdf_form_prompt)
+        self.assertIn("completed forms or mixed pages", pdf_form_prompt)
+        self.assertIn("printed text, form fields and labels", google_drive_prompt)
+        self.assertIn("handwriting, and annotations", google_drive_prompt)
 
     def test_gemini_request_interval_defaults_and_can_be_configured(self):
         """Use a conservative default while allowing project-specific pacing."""
@@ -627,15 +636,21 @@ class TranscriptionFormattingTests(unittest.TestCase):
         self.assertEqual(state["Google Drive/Today.pdf"]["pages"], {"1": "page one"})
         self.assertFalse(state["Google Drive/Today.pdf"]["complete"])
 
-    def test_inserts_page_separators_and_keeps_empty_pages(self):
-        """Include a separator for each page and identify pages without readable text."""
+    def test_inserts_page_separators_and_normalizes_subheadings(self):
+        """Join non-empty pages seamlessly and shift H1 subheadings to H2."""
         markdown = format_page_transcriptions(
-            [(1, "- first item"), (2, ""), (3, "[x] completed")]
+            [
+                (1, "# Section One\n\n- first item"),
+                (2, "[No readable text on this page.]"),
+                (3, "## Subsection\n\n```sh\n# comment\n```\n\n[x] completed"),
+            ]
         )
 
-        self.assertIn("### Page 1\n\n- first item", markdown)
-        self.assertIn("---\n\n### Page 2\n\n[No readable text on this page.]", markdown)
-        self.assertIn("---\n\n### Page 3\n\n[x] completed", markdown)
+        self.assertEqual(
+            markdown,
+            "## Section One\n\n- first item\n\n"
+            "## Subsection\n\n```sh\n# comment\n```\n\n[x] completed",
+        )
 
     def test_loads_metadata_for_google_drive_source_pdf(self):
         """Load a PDF's source details from the Google Drive sync manifest."""
@@ -888,7 +903,9 @@ class TranscriptionFormattingTests(unittest.TestCase):
             note = note_path.read_text(encoding="utf-8")
 
         self.assertEqual(processed, 1)
-        self.assertLess(note.index("[!WARNING]"), note.index("# 1. Introduction"))
+        self.assertIn("generated_by: writings-sync", note)
+        self.assertNotIn("[!WARNING]", note)
+        self.assertLess(note.index("generated_by:"), note.index("# 1. Introduction"))
         self.assertIn(
             "## Introduction\n\nFirst clear paragraph.\n\nSecond clear paragraph.",
             note,
@@ -896,6 +913,8 @@ class TranscriptionFormattingTests(unittest.TestCase):
         self.assertIn("Saved handwriting transcription.", note)
         self.assertNotIn("Flattened paragraphs from the source", note)
         self.assertNotIn("#### Typed text", note)
+        self.assertNotIn("## Handwriting transcription", note)
+        self.assertNotIn("## Original pages", note)
         transcriber.assert_not_called()
 
     def test_skip_remarkable_leaves_that_source_unprocessed(self):
@@ -1001,6 +1020,283 @@ class TranscriptionFormattingTests(unittest.TestCase):
             self.assertNotIn("Google Drive/Old Folder/Removed.pdf", state)
             self.assertNotIn("Google Drive/current.pdf", state)
             self.assertIn("reMarkable/Still Here.pdf", state)
+
+    def test_typed_only_note_is_preserved_when_prior_pdf_was_removed(self):
+        """Do not delete a typed-only Markdown file when its old PDF disappears."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            remarkable = root / "reMarkable"
+            remarkable.mkdir()
+            output = root / "Markdown"
+            typed_note = output / "reMarkable" / "Work" / "Note.md"
+            typed_note.parent.mkdir(parents=True)
+            typed_note.write_text("# Note\n\nTyped content.", encoding="utf-8")
+            old_assets = output / "assets" / "reMarkable" / "Work" / "Note"
+            old_assets.mkdir(parents=True)
+            (old_assets / "page-001.jpg").write_bytes(b"stale image")
+            marker = output / ".remarkable-typed-text" / "Work" / "doc-1.typed-only.json"
+            marker.parent.mkdir(parents=True)
+            marker.write_text(json.dumps({"title": "Note"}), encoding="utf-8")
+            state_path = output / ".transcription-state.json"
+            state_path.write_text(
+                json.dumps(
+                    {
+                        "reMarkable/Work/Note.pdf": {
+                            "input_hash": "old-pdf-hash",
+                            "model": "test-model",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            transcribe_pdf_sources(
+                root / "GoogleDrive",
+                remarkable,
+                None,
+                output,
+                "",
+                "test-model",
+                include_google_drive=False,
+            )
+
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            self.assertTrue(typed_note.is_file())
+            self.assertFalse(old_assets.exists())
+            self.assertNotIn("reMarkable/Work/Note.pdf", state)
+
+    def test_cross_folder_same_named_notes_use_their_own_remarks_markdown(self):
+        """Scope _obsidian.md lookup by relative folder so same-named notes do not collide."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            remarkable = root / "reMarkable"
+            output = root / "Markdown"
+            for folder in ("Home", "Work"):
+                pdf = remarkable / folder / "Notes.pdf"
+                pdf.parent.mkdir(parents=True)
+                pdf.write_bytes(f"pdf-{folder}".encode("utf-8"))
+                sidecar = output / ".remarkable-typed-text" / folder / "Notes _obsidian.md"
+                sidecar.parent.mkdir(parents=True)
+                sidecar.write_text(
+                    f"---\ntitle: Notes ({folder})\nscrybble_filename: legacy.zip\ntags: [{folder.lower()}]\n---\n\nHighlights from {folder}.",
+                    encoding="utf-8",
+                )
+
+            with (
+                patch(
+                    "scripts.transcribe_pdfs._render_pdf_pages",
+                    return_value=[root / "page.jpg"],
+                ),
+                patch("scripts.transcribe_pdfs.GeminiTranscriber") as transcriber,
+            ):
+                transcriber.return_value.transcribe_page.return_value = "Handwritten."
+                processed = transcribe_pdf_sources(
+                    root / "GoogleDrive",
+                    remarkable,
+                    None,
+                    output,
+                    "test-key",
+                    "test-model",
+                    include_google_drive=False,
+                )
+
+            self.assertEqual(processed, 2)
+            home_md = (output / "reMarkable" / "Home" / "Notes.md").read_text(encoding="utf-8")
+            work_md = (output / "reMarkable" / "Work" / "Notes.md").read_text(encoding="utf-8")
+            self.assertIn("Highlights from Home.", home_md)
+            self.assertIn("home", home_md)
+            self.assertNotIn("scrybble_filename", home_md)
+            self.assertNotIn("Highlights from Work.", home_md)
+            self.assertIn("Highlights from Work.", work_md)
+            self.assertNotIn("Highlights from Home.", work_md)
+
+    def test_gemini_transcribes_multiple_pages_in_single_batch_request(self):
+        """Send up to GEMINI_PAGES_PER_BATCH pages in one API call to multiply throughput."""
+        genai_types = types.ModuleType("google.genai.types")
+        genai_types.Part = types.SimpleNamespace(
+            from_bytes=Mock(side_effect=lambda data, mime_type: f"part:{data.decode()}")
+        )
+        genai_module = types.ModuleType("google.genai")
+        genai_module.types = genai_types
+        google_module = types.ModuleType("google")
+        google_module.__path__ = []
+        google_module.genai = genai_module
+
+        models = Mock()
+        models.generate_content.return_value = types.SimpleNamespace(
+            text=(
+                "<<<PAGE 1>>>\nFirst page text.\n<<<END PAGE 1>>>\n\n"
+                "<<<PAGE 2>>>\nSecond page text.\n<<<END PAGE 2>>>"
+            )
+        )
+        transcriber = GeminiTranscriber.__new__(GeminiTranscriber)
+        transcriber.client = types.SimpleNamespace(models=models)
+        transcriber.model = "test-model"
+        transcriber.request_interval_seconds = 0
+        transcriber._last_request_started_at = None
+
+        with tempfile.TemporaryDirectory() as temporary:
+            p1 = Path(temporary) / "page-001.jpg"
+            p2 = Path(temporary) / "page-002.jpg"
+            p1.write_bytes(b"img1")
+            p2.write_bytes(b"img2")
+            with patch.dict(
+                sys.modules, {"google": google_module, "google.genai": genai_module}
+            ):
+                results = transcriber.transcribe_pages(
+                    [(1, p1), (2, p2)], "Batch Note", "Google Drive"
+                )
+
+        self.assertEqual(models.generate_content.call_count, 1)
+        self.assertEqual(results, {1: "First page text.", 2: "Second page text."})
+
+    def test_gemini_batch_falls_back_to_single_page_on_malformed_delimiters(self):
+        """Fall back to per-page requests if the model omits batch page markers."""
+        genai_types = types.ModuleType("google.genai.types")
+        genai_types.Part = types.SimpleNamespace(
+            from_bytes=Mock(return_value="image-part")
+        )
+        genai_module = types.ModuleType("google.genai")
+        genai_module.types = genai_types
+        google_module = types.ModuleType("google")
+        google_module.__path__ = []
+        google_module.genai = genai_module
+
+        models = Mock()
+        models.generate_content.side_effect = [
+            types.SimpleNamespace(text="Unformatted response without markers"),
+            types.SimpleNamespace(text="Fallback page 1"),
+            types.SimpleNamespace(text="Fallback page 2"),
+        ]
+        transcriber = GeminiTranscriber.__new__(GeminiTranscriber)
+        transcriber.client = types.SimpleNamespace(models=models)
+        transcriber.model = "test-model"
+        transcriber.request_interval_seconds = 0
+        transcriber._last_request_started_at = None
+
+        with tempfile.TemporaryDirectory() as temporary:
+            p1 = Path(temporary) / "page-001.jpg"
+            p2 = Path(temporary) / "page-002.jpg"
+            p1.write_bytes(b"img1")
+            p2.write_bytes(b"img2")
+            with patch.dict(
+                sys.modules, {"google": google_module, "google.genai": genai_module}
+            ):
+                results = transcriber.transcribe_pages(
+                    [(1, p1), (2, p2)], "Batch Note", "Google Drive"
+                )
+
+        self.assertEqual(models.generate_content.call_count, 3)
+        self.assertEqual(results, {1: "Fallback page 1", 2: "Fallback page 2"})
+
+    def test_interleaves_remarkable_and_google_drive_pdfs_across_runs(self):
+        """Alternate between sources so rate limits on one do not starve the other."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            google_drive = root / "GoogleDrive"
+            remarkable = root / "reMarkable"
+            google_drive.mkdir()
+            remarkable.mkdir()
+            (remarkable / "R1.pdf").write_bytes(b"r1")
+            (remarkable / "R2.pdf").write_bytes(b"r2")
+            (google_drive / "G1.pdf").write_bytes(b"g1")
+            output = root / "Markdown"
+
+            seen_order = []
+
+            def fake_transcribe(_img, _page, title, source):
+                seen_order.append((source, title))
+                if len(seen_order) == 2:
+                    raise TransientGeminiError("quota", 429, defer_remaining=True)
+                return f"Text for {title}"
+
+            transcriber = Mock()
+            transcriber.transcribe_page.side_effect = fake_transcribe
+
+            with (
+                patch(
+                    "scripts.transcribe_pdfs._render_pdf_pages",
+                    return_value=[root / "page.jpg"],
+                ),
+                patch("scripts.transcribe_pdfs.GeminiTranscriber", return_value=transcriber),
+                patch("scripts.transcribe_pdfs._load_google_drive_metadata", return_value={}),
+            ):
+                processed = transcribe_pdf_sources(
+                    google_drive,
+                    remarkable,
+                    None,
+                    output,
+                    "api-key",
+                    "test-model",
+                )
+
+        # R1 succeeds, then G1 is attempted before R2, so Google Drive is not starved.
+        self.assertEqual(processed, 1)
+        self.assertEqual(seen_order, [("reMarkable", "R1"), ("Google Drive", "G1")])
+
+    def test_retroactively_upgrades_existing_markdown_without_gemini_calls(self):
+        """Rebuild old-format Markdown notes from cached pages without calling Gemini."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            google_drive = root / "GoogleDrive"
+            google_drive.mkdir()
+            pdf_path = google_drive / "Meeting.pdf"
+            pdf_bytes = b"meeting pdf"
+            pdf_path.write_bytes(pdf_bytes)
+            output = root / "Markdown"
+            note_path = output / "Google Drive" / "Meeting.md"
+            note_path.parent.mkdir(parents=True)
+            note_path.write_text("old v2 markdown", encoding="utf-8")
+
+            pdf_hash = hashlib.sha256(pdf_bytes).hexdigest()
+            page_input_hash = hashlib.sha256(
+                (pdf_hash + "Google Drive" + "Meeting").encode("utf-8")
+            ).hexdigest()
+            (output / ".transcription-state.json").write_text(
+                json.dumps(
+                    {
+                        "Google Drive/Meeting.pdf": {
+                            "input_hash": "old-v2-input-hash",
+                            "page_input_hash": page_input_hash,
+                            "note_hash": "old-v2-note-hash",
+                            "model": "test-model",
+                            "pages": {
+                                "1": "# Meeting\n\n# Agenda\n\nFirst item.",
+                                "2": "[No readable text on this page.]",
+                                "3": "# Action Items\n\n- [ ] Follow up",
+                            },
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with (
+                patch(
+                    "scripts.transcribe_pdfs._render_pdf_pages",
+                    return_value=[root / "p1.jpg", root / "p2.jpg", root / "p3.jpg"],
+                ),
+                patch("scripts.transcribe_pdfs.GeminiTranscriber") as transcriber,
+            ):
+                processed = transcribe_pdf_sources(
+                    google_drive,
+                    root / "reMarkable",
+                    None,
+                    output,
+                    "",
+                    "test-model",
+                    include_remarkable=False,
+                )
+
+            transcriber.assert_not_called()
+            self.assertEqual(processed, 1)
+            upgraded = note_path.read_text(encoding="utf-8")
+            self.assertNotIn("pdf_sha256", upgraded)
+            self.assertNotIn("[!WARNING]", upgraded)
+            self.assertNotIn("### Page", upgraded)
+            self.assertIn("# Meeting\n\n## Agenda\n\nFirst item.\n\n## Action Items\n\n- [ ] Follow up", upgraded)
+            state = json.loads((output / ".transcription-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["_markdown_format_version"], MARKDOWN_FORMAT_VERSION)
 
 
 if __name__ == "__main__":

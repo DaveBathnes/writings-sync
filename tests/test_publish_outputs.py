@@ -672,6 +672,65 @@ class OutputPublishingTests(unittest.TestCase):
         self.assertEqual(commands[6], ["rclone", "mkdir", "gdrive:Primary/GoogleDrive"])
         self.assertTrue(all(call.kwargs["check"] for call in run.call_args_list))
 
+    def test_reuses_runner_temp_github_checkout_across_restore_and_checkpoints(self):
+        """Clone the GitHub archive once per runner job and reuse it for checkpoints."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            runner_temp = root / "runner_temp"
+            runner_temp.mkdir()
+            clone_calls = []
+
+            def run_git(command, **kwargs):
+                if command[1:3] == ["clone", "--depth=1"]:
+                    clone_calls.append(command)
+                    repo_path = Path(command[-1])
+                    (repo_path / ".git").mkdir(parents=True)
+                    (repo_path / "Raw").mkdir()
+                    (repo_path / "Raw" / "note.rmdoc").write_bytes(b"initial")
+                if "diff" in command:
+                    return subprocess.CompletedProcess(command, 1)
+                return subprocess.CompletedProcess(command, 0)
+
+            with (
+                patch.dict("os.environ", {"RUNNER_TEMP": str(runner_temp)}),
+                patch("scripts.publish_outputs.shutil.which", return_value="git"),
+                patch("scripts.publish_outputs.subprocess.run", side_effect=run_git),
+            ):
+                restore_outputs(
+                    workspace,
+                    "",
+                    "",
+                    "",
+                    github_repository="private-owner/private-writings",
+                    github_token="secret-token",
+                )
+                (workspace / "Markdown").mkdir()
+                (workspace / "Markdown" / "note.md").write_text("v1", encoding="utf-8")
+                publish_outputs(
+                    workspace,
+                    "",
+                    "",
+                    "",
+                    github_repository="private-owner/private-writings",
+                    github_token="secret-token",
+                    only=(Path("Markdown"),),
+                    github_only=True,
+                )
+                (workspace / "Markdown" / "note.md").write_text("v2", encoding="utf-8")
+                publish_outputs(
+                    workspace,
+                    "",
+                    "",
+                    "",
+                    github_repository="private-owner/private-writings",
+                    github_token="secret-token",
+                    only=(Path("Markdown"),),
+                )
+
+            self.assertEqual(len(clone_calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

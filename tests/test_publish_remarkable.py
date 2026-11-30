@@ -69,8 +69,9 @@ class PublishRemarkablePdfsTests(unittest.TestCase):
             content = note.read_text(encoding="utf-8")
             self.assertEqual(copied, 0)
             self.assertFalse((output / "Typed note.pdf").exists())
-            self.assertIn("> [!WARNING] **Do not edit this generated file**", content)
-            self.assertLess(content.index("[!WARNING]"), content.index("# Typed note"))
+            self.assertIn("generated_by: writings-sync", content)
+            self.assertNotIn("[!WARNING]", content)
+            self.assertLess(content.index("generated_by:"), content.index("# Typed note"))
             self.assertIn("First clear paragraph.\n\nSecond clear paragraph.", content)
             self.assertIn(
                 "- First item\n  - Nested item\n2. Final item", content

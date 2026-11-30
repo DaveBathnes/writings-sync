@@ -1,23 +1,25 @@
-"""Tests for workflow configuration validation and phase flags."""
+"""Tests for workflow configuration validation, incremental rendering, and phases."""
 
 import json
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
+from scripts.integrations.remarkable import render_incremental
 from scripts.run_pipeline import (
-    RMAPI_REVISION,
-    REMARKS_REVISION,
-    REMARKS_NIXPKGS_REVISION,
     REMARKABLE_RENDER_VERSION,
     REMARKABLE_RENDER_VERSION_KEY,
+    REMARKS_NIXPKGS_REVISION,
+    REMARKS_REVISION,
+    RMAPI_REVISION,
     WorkflowConfigurationError,
     _configure_remarks_fontconfig,
     _prepare_rmapi,
-    _render_remarks,
     _remarkable_device_settings,
+    _render_remarks,
     _sync_remarkable,
     process_and_publish,
     render_changed_sources,
@@ -28,7 +30,7 @@ from scripts.run_pipeline import (
 
 
 class PipelineConfigurationTests(unittest.TestCase):
-    """Check valid source/output combinations and reject incomplete settings."""
+    """Check valid source/output combinations, incremental rendering, and phase routing."""
 
     def test_remarks_revision_uses_the_latest_upstream_commit(self):
         """Pin the latest reviewed Remarks commit with current-format support."""
@@ -37,24 +39,21 @@ class PipelineConfigurationTests(unittest.TestCase):
             "2b0caff897bb0d6dda57f6dc1b0e2fb08f73f051",
         )
 
-    def test_remarks_runs_the_image_tag_reported_by_docker_load(self):
-        """Use Nix's generated local image tag instead of assuming latest exists."""
+    def test_remarks_runs_the_image_tag_reported_by_docker_load_in_single_batch(self):
+        """Use Nix's generated local image tag and batch manifest in one container."""
         with tempfile.TemporaryDirectory() as temporary:
             runner_temp = Path(temporary)
             input_directory = runner_temp / "remarks-input"
             input_directory.mkdir()
-            (input_directory / "note.rmdoc").touch()
-            (input_directory / "note.metadata").touch()
+            (input_directory / "note.metadata").write_text("{}", encoding="utf-8")
             output_directory = runner_temp / "remarks-output"
             loaded_image = "remarks-bin:jia2b0c8dl2jlvi5q85yw84a0"
+            captured_jobs = []
 
             def run(command, **kwargs):
                 if command[:2] == ["docker", "load"]:
                     return subprocess.CompletedProcess(
-                        command,
-                        0,
-                        stdout=f"Loaded image: {loaded_image}\n",
-                        stderr="",
+                        command, 0, stdout=f"Loaded image: {loaded_image}\n", stderr=""
                     )
                 if command[:2] == ["docker", "inspect"]:
                     return subprocess.CompletedProcess(
@@ -63,13 +62,21 @@ class PipelineConfigurationTests(unittest.TestCase):
                         stdout='["/nix/store/test-remarks-env/bin/remarks"]',
                         stderr="",
                     )
+                if command[:2] == ["docker", "run"]:
+                    in_mount = next(
+                        value.removesuffix(":/in:ro")
+                        for value in command
+                        if value.endswith(":/in:ro")
+                    )
+                    captured_jobs.extend(
+                        json.loads((Path(in_mount) / "batch.json").read_text(encoding="utf-8"))
+                    )
                 return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
             with (
                 patch("scripts.run_pipeline._runner_temp", return_value=runner_temp),
                 patch("scripts.run_pipeline.REPOSITORY_ROOT", runner_temp),
                 patch("scripts.run_pipeline._configure_remarks_fontconfig"),
-                patch("scripts.run_pipeline._run_script"),
                 patch(
                     "scripts.integrations.remarkable.remarkable_document_paths",
                     return_value={"note": Path("Work/Projects/Note")},
@@ -83,11 +90,6 @@ class PipelineConfigurationTests(unittest.TestCase):
                 for call in run_command.call_args_list
                 if call.args[0][:2] == ["docker", "run"]
             )
-            docker_load = next(
-                call
-                for call in run_command.call_args_list
-                if call.args[0][:2] == ["docker", "load"]
-            )
             docker_save = next(
                 call
                 for call in run_command.call_args_list
@@ -99,26 +101,26 @@ class PipelineConfigurationTests(unittest.TestCase):
                 if call.args[0][:2] == ["nix", "build"]
             )
             image_index = docker_run.index(loaded_image)
-            output_volume = f"{output_directory}:/out"
-            output_volume_index = docker_run.index(output_volume)
-            self.assertEqual(docker_run[output_volume_index - 1], "--volume")
-            self.assertLess(output_volume_index, image_index)
-            self.assertEqual(docker_run[image_index + 1 :], [
-                "/remarks_renderer.py",
-                "/in",
-                "/out/Work/Projects",
-                "PAPER_PRO",
-            ])
+            self.assertEqual(
+                docker_run[image_index + 1 :],
+                ["/remarks_renderer.py", "--batch", "/in/batch.json"],
+            )
+            self.assertEqual(
+                captured_jobs,
+                [
+                    {
+                        "input_dir": "/in/note",
+                        "output_dir": "/out/Work/Projects",
+                        "device": "PAPER_PRO",
+                    }
+                ],
+            )
             self.assertEqual(
                 docker_run[docker_run.index("--entrypoint") + 1],
                 "/nix/store/test-remarks-env/bin/python",
             )
             self.assertIn("XDG_CACHE_HOME=/tmp/.cache", docker_run)
-            self.assertTrue(docker_load.kwargs["capture_output"])
-            self.assertTrue(docker_load.kwargs["text"])
-            self.assertEqual(docker_save.args[0][0:2], ["docker", "save"])
             self.assertIn(str(runner_temp / "remarks-image.tar"), docker_save.args[0])
-            self.assertIn(loaded_image, docker_save.args[0])
             self.assertEqual(
                 nix_build.args[0],
                 [
@@ -137,20 +139,16 @@ class PipelineConfigurationTests(unittest.TestCase):
             runner_temp = Path(temporary)
             input_directory = runner_temp / "remarks-input"
             input_directory.mkdir()
-            (input_directory / "note.rmdoc").touch()
-            (input_directory / "note.metadata").touch()
+            (input_directory / "note.metadata").write_text("{}", encoding="utf-8")
             output_directory = runner_temp / "remarks-output"
             image_archive = runner_temp / "remarks-image.tar"
             image_archive.write_bytes(b"cached docker image")
             cached_image = "remarks-bin:cached"
 
-            def run(command, **kwargs):
+            def run(command, **_kwargs):
                 if command[:2] == ["docker", "load"]:
                     return subprocess.CompletedProcess(
-                        command,
-                        0,
-                        stdout=f"Loaded image: {cached_image}\n",
-                        stderr="",
+                        command, 0, stdout=f"Loaded image: {cached_image}\n", stderr=""
                     )
                 if command[:2] == ["docker", "inspect"]:
                     return subprocess.CompletedProcess(
@@ -165,7 +163,6 @@ class PipelineConfigurationTests(unittest.TestCase):
                 patch("scripts.run_pipeline._runner_temp", return_value=runner_temp),
                 patch("scripts.run_pipeline.REPOSITORY_ROOT", runner_temp),
                 patch("scripts.run_pipeline._configure_remarks_fontconfig") as configure,
-                patch("scripts.run_pipeline._run_script"),
                 patch("scripts.run_pipeline._run", side_effect=run) as run_command,
             ):
                 _render_remarks(input_directory, output_directory)
@@ -180,8 +177,8 @@ class PipelineConfigurationTests(unittest.TestCase):
             )
             configure.assert_not_called()
 
-    def test_remarks_runs_each_document_with_an_isolated_input_root(self):
-        """Prevent Remarks from indexing one document against another's pages."""
+    def test_remarks_stages_multiple_documents_isolated_inside_one_container_run(self):
+        """Stage each document in its own directory while invoking Docker only once."""
         with tempfile.TemporaryDirectory() as temporary:
             runner_temp = Path(temporary)
             input_directory = runner_temp / "remarks-input"
@@ -195,18 +192,15 @@ class PipelineConfigurationTests(unittest.TestCase):
                 )
                 page_directory = input_directory / document_id
                 page_directory.mkdir()
-                (page_directory / "page.rm").write_text(
-                    "page data", encoding="utf-8"
-                )
+                (page_directory / "page.rm").write_text("page data", encoding="utf-8")
             output_directory = runner_temp / "remarks-output"
+            observed_isolated = {}
+            observed_jobs = []
 
-            def run(command, **kwargs):
+            def run(command, **_kwargs):
                 if command[:2] == ["docker", "load"]:
                     return subprocess.CompletedProcess(
-                        command,
-                        0,
-                        stdout="Loaded image: remarks-bin:current\n",
-                        stderr="",
+                        command, 0, stdout="Loaded image: remarks-bin:current\n", stderr=""
                     )
                 if command[:2] == ["docker", "inspect"]:
                     return subprocess.CompletedProcess(
@@ -215,13 +209,29 @@ class PipelineConfigurationTests(unittest.TestCase):
                         stdout='["/nix/store/test-remarks-env/bin/remarks"]',
                         stderr="",
                     )
+                if command[:2] == ["docker", "run"]:
+                    in_mount = Path(
+                        next(
+                            value.removesuffix(":/in:ro")
+                            for value in command
+                            if value.endswith(":/in:ro")
+                        )
+                    )
+                    observed_jobs.extend(
+                        json.loads((in_mount / "batch.json").read_text(encoding="utf-8"))
+                    )
+                    for sub in ("first", "second"):
+                        doc_dir = in_mount / sub
+                        observed_isolated[sub] = (
+                            [p.stem for p in doc_dir.glob("*.metadata")],
+                            (doc_dir / sub / "page.rm").is_file(),
+                        )
                 return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
 
             with (
                 patch("scripts.run_pipeline._runner_temp", return_value=runner_temp),
                 patch("scripts.run_pipeline.REPOSITORY_ROOT", runner_temp),
                 patch("scripts.run_pipeline._configure_remarks_fontconfig"),
-                patch("scripts.run_pipeline._run_script"),
                 patch("scripts.run_pipeline._run", side_effect=run) as run_command,
                 patch.dict(
                     "os.environ",
@@ -239,24 +249,92 @@ class PipelineConfigurationTests(unittest.TestCase):
                 for call in run_command.call_args_list
                 if call.args[0][:2] == ["docker", "run"]
             ]
-            self.assertEqual(len(docker_runs), 2)
-            isolated_document_ids = set()
-            selected_devices = set()
-            for command in docker_runs:
-                input_mount = next(
-                    value.removesuffix(":/in")
-                    for value in command
-                    if value.endswith(":/in")
-                )
-                document_input = Path(input_mount)
-                metadata_files = list(document_input.glob("*.metadata"))
-                self.assertEqual(len(metadata_files), 1)
-                document_id = metadata_files[0].stem
-                self.assertTrue((document_input / document_id / "page.rm").is_file())
-                isolated_document_ids.add(document_id)
-                selected_devices.add(command[-1])
-            self.assertEqual(isolated_document_ids, {"first", "second"})
-            self.assertEqual(selected_devices, {"PAPER_PRO_MOVE", "PAPER_PURE"})
+            self.assertEqual(len(docker_runs), 1)
+            self.assertEqual(observed_isolated["first"], (["first"], True))
+            self.assertEqual(observed_isolated["second"], (["second"], True))
+            self.assertEqual(
+                {job["device"] for job in observed_jobs},
+                {"PAPER_PRO_MOVE", "PAPER_PURE"},
+            )
+
+    def test_incremental_render_skips_unchanged_archives_and_cleans_moved_duplicates(self):
+        """Render only changed .rmdoc files and replace old paths when a note moves."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            runner_temp = root / "temp"
+            runner_temp.mkdir()
+            (runner_temp / "remarks-image.tar").write_bytes(b"cached")
+            raw_rm = root / "Raw" / "reMarkable"
+
+            def write_rmdoc(rel_path: str, doc_id: str, title: str, modified: int, body: str):
+                archive = raw_rm / rel_path
+                archive.parent.mkdir(parents=True, exist_ok=True)
+                with zipfile.ZipFile(archive, "w") as zf:
+                    zf.writestr(
+                        f"{doc_id}.metadata",
+                        json.dumps({"lastModified": str(modified), "visibleName": title}),
+                    )
+                    zf.writestr(f"{doc_id}/p1.rm", body)
+
+            write_rmdoc("Inbox/First.rmdoc", "doc-a", "First", 100, "v1")
+            write_rmdoc("Work/Second.rmdoc", "doc-b", "Second", 100, "v1")
+
+            batch_history = []
+
+            def run(command, **_kwargs):
+                if command[:2] == ["docker", "load"]:
+                    return subprocess.CompletedProcess(
+                        command, 0, stdout="Loaded image: remarks-bin:cached\n", stderr=""
+                    )
+                if command[:2] == ["docker", "inspect"]:
+                    return subprocess.CompletedProcess(
+                        command, 0, stdout='["/nix/bin/remarks"]', stderr=""
+                    )
+                if command[:2] == ["docker", "run"]:
+                    in_mount = Path(
+                        next(v.removesuffix(":/in:ro") for v in command if v.endswith(":/in:ro"))
+                    )
+                    out_mount = Path(
+                        next(v.removesuffix(":/out") for v in command if v.endswith(":/out"))
+                    )
+                    jobs = json.loads((in_mount / "batch.json").read_text(encoding="utf-8"))
+                    batch_history.append(jobs)
+                    for job in jobs:
+                        doc_id = job["input_dir"].removeprefix("/in/")
+                        meta = json.loads(
+                            (in_mount / doc_id / f"{doc_id}.metadata").read_text(encoding="utf-8")
+                        )
+                        rel_out = job["output_dir"].removeprefix("/out/")
+                        target_dir = out_mount / rel_out
+                        target_dir.mkdir(parents=True, exist_ok=True)
+                        (target_dir / f"{meta['visibleName']} _remarks.pdf").write_bytes(
+                            b"rendered pdf"
+                        )
+                return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+            # Run 1: both documents rendered in one container
+            rendered_1 = render_incremental(root, runner_temp, {}, 2, run)
+            self.assertEqual(rendered_1, 2)
+            self.assertEqual(len(batch_history), 1)
+            self.assertEqual(len(batch_history[0]), 2)
+            self.assertTrue((root / "reMarkable" / "Inbox" / "First.pdf").is_file())
+            self.assertTrue((root / "reMarkable" / "Work" / "Second.pdf").is_file())
+
+            # Run 2: nothing changed -> zero Docker runs!
+            rendered_2 = render_incremental(root, runner_temp, {}, 2, run)
+            self.assertEqual(rendered_2, 0)
+            self.assertEqual(len(batch_history), 1)
+
+            # Run 3: doc-a is moved & renamed to Projects/Renamed.rmdoc (Inbox/First.rmdoc kept in Raw)
+            write_rmdoc("Projects/Renamed.rmdoc", "doc-a", "Renamed", 200, "v2")
+            rendered_3 = render_incremental(root, runner_temp, {}, 2, run)
+            self.assertEqual(rendered_3, 1)
+            self.assertEqual(len(batch_history), 2)
+            # Only doc-a was staged and rendered; doc-b was reused!
+            self.assertEqual([j["input_dir"] for j in batch_history[1]], ["/in/doc-a"])
+            self.assertFalse((root / "reMarkable" / "Inbox" / "First.pdf").exists())
+            self.assertTrue((root / "reMarkable" / "Projects" / "Renamed.pdf").is_file())
+            self.assertTrue((root / "reMarkable" / "Work" / "Second.pdf").is_file())
 
     def test_device_settings_accept_document_overrides_and_validate_profiles(self):
         """Use explicit profiles for mixed-device accounts without guessing IDs."""
@@ -310,7 +388,7 @@ class PipelineConfigurationTests(unittest.TestCase):
             "${pythonSet.rmc}/${python.sitePackages}/rmc/assets/fonts",
             configured_flake,
         )
-        self.assertIn('FONTCONFIG_FILE=${remarksFontconfig}', configured_flake)
+        self.assertIn("FONTCONFIG_FILE=${remarksFontconfig}", configured_flake)
         self.assertEqual(configured_flake.count("FONTCONFIG_FILE="), 1)
 
     def test_remarks_rejects_input_without_root_level_metadata(self):
@@ -322,7 +400,7 @@ class PipelineConfigurationTests(unittest.TestCase):
             (input_directory / "note.rmdoc").touch()
 
             with (
-                patch("scripts.run_pipeline._run_script"),
+                patch("scripts.run_pipeline.REPOSITORY_ROOT", runner_temp),
                 patch("scripts.run_pipeline._run") as run_command,
                 self.assertRaisesRegex(RuntimeError, "root-level \\.metadata"),
             ):
@@ -400,11 +478,15 @@ class PipelineConfigurationTests(unittest.TestCase):
                 },
                 clear=True,
             ),
-            patch("scripts.run_pipeline._run_script") as run_script,
+            patch("scripts.run_pipeline._render_remarkable_incremental") as render_rm,
+            patch("scripts.run_pipeline._transcribe_sources") as transcribe,
+            patch("scripts.run_pipeline._publish_archive") as publish,
         ):
             process_and_publish()
 
-        run_script.assert_not_called()
+        render_rm.assert_not_called()
+        transcribe.assert_not_called()
+        publish.assert_not_called()
 
     def test_processes_only_changed_sources_and_publishes_their_outputs(self):
         """Leave unchanged Google Drive outputs alone when only reMarkable changed."""
@@ -424,33 +506,23 @@ class PipelineConfigurationTests(unittest.TestCase):
                     clear=True,
                 ),
                 patch("scripts.run_pipeline.REPOSITORY_ROOT", root),
-                patch("scripts.run_pipeline._reset_directory"),
-                patch("scripts.run_pipeline._render_remarks"),
-                patch("scripts.run_pipeline._run_script") as run_script,
+                patch("scripts.run_pipeline._render_remarkable_incremental") as render_rm,
+                patch("scripts.run_pipeline._transcribe_sources") as transcribe,
+                patch("scripts.run_pipeline._publish_archive") as publish,
             ):
                 process_and_publish()
 
-            calls = [call.args for call in run_script.call_args_list]
-            transcription = next(call for call in calls if call[0] == "transcribe_pdfs.py")
-            publications = [call for call in calls if call[0] == "publish_outputs.py"]
-
-        self.assertIn("--skip-google-drive", transcription)
-        self.assertNotIn("--skip-remarkable", transcription)
-        self.assertEqual(
-            publications[0],
-            ("publish_outputs.py", "--only", "reMarkable", "--only", "Markdown"),
+        render_rm.assert_called_once()
+        transcribe.assert_called_once_with(
+            include_remarkable=True, include_google_drive=False
         )
         self.assertEqual(
-            publications[-1],
-            (
-                "publish_outputs.py",
-                "--only",
-                "Raw",
-                "--only",
-                "reMarkable",
-                "--only",
-                "Markdown",
-            ),
+            publish.call_args_list[0].kwargs["only"],
+            (Path("reMarkable"), Path("Markdown")),
+        )
+        self.assertEqual(
+            publish.call_args_list[-1].kwargs["only"],
+            (Path("Raw"), Path("reMarkable"), Path("Markdown")),
         )
 
     def test_google_drive_change_skips_remarkable_and_limits_publication(self):
@@ -470,27 +542,20 @@ class PipelineConfigurationTests(unittest.TestCase):
                     },
                     clear=True,
                 ),
-                patch("scripts.run_pipeline._render_remarks") as render_remarks,
-                patch("scripts.run_pipeline._run_script") as run_script,
+                patch("scripts.run_pipeline._render_remarkable_incremental") as render_rm,
+                patch("scripts.run_pipeline._transcribe_sources") as transcribe,
+                patch("scripts.run_pipeline._publish_archive") as publish,
             ):
                 process_and_publish()
 
-            calls = [call.args for call in run_script.call_args_list]
-            transcription = next(call for call in calls if call[0] == "transcribe_pdfs.py")
-            publication = next(call for call in calls if call[0] == "publish_outputs.py")
-
-        render_remarks.assert_not_called()
-        self.assertIn("--skip-remarkable", transcription)
-        self.assertNotIn("--skip-google-drive", transcription)
+        render_rm.assert_not_called()
+        transcribe.assert_called_once_with(
+            include_remarkable=False, include_google_drive=True
+        )
+        publish.assert_called_once()
         self.assertEqual(
-            publication,
-            (
-                "publish_outputs.py",
-                "--only",
-                "Boox",
-                "--only",
-                "Markdown",
-            ),
+            publish.call_args.kwargs["only"],
+            (Path("Boox"), Path("Markdown")),
         )
 
     def test_manual_run_can_publish_all_outputs_without_source_changes(self):
@@ -507,12 +572,12 @@ class PipelineConfigurationTests(unittest.TestCase):
                 },
                 clear=True,
             ),
-            patch("scripts.run_pipeline._run_script") as run_script,
+            patch("scripts.run_pipeline._publish_archive") as publish,
         ):
             process_and_publish()
 
-        self.assertEqual(run_script.call_args_list[0].args, ("publish_outputs.py",))
-        self.assertEqual(len(run_script.call_args_list), 1)
+        publish.assert_called_once()
+        self.assertNotIn("only", publish.call_args.kwargs)
 
     def test_sync_records_google_drive_change_status_for_the_process_phase(self):
         """Persist newly downloaded source data before expensive processing starts."""
@@ -529,35 +594,18 @@ class PipelineConfigurationTests(unittest.TestCase):
                     clear=True,
                 ),
                 patch("scripts.run_pipeline.REPOSITORY_ROOT", root),
-                patch(
-                    "scripts.run_pipeline._run_script",
-                    side_effect=[
-                        "",
-                        "Synced 2 latest Google Drive PDF(s).\n"
-                        "GOOGLE_DRIVE_SOURCE_CHANGED=true",
-                        "",
-                    ],
-                ) as run_script,
+                patch("scripts.run_pipeline._restore_archive") as restore,
+                patch("scripts.run_pipeline._sync_google_drive", return_value=True),
+                patch("scripts.run_pipeline._publish_archive") as publish,
                 patch("scripts.run_pipeline._write_github_environment") as write_environment,
             ):
                 sync_sources()
 
+            restore.assert_called_once()
+            publish.assert_called_once()
             self.assertEqual(
-                run_script.call_args_list[0].args,
-                ("publish_outputs.py", "--restore"),
-            )
-            self.assertEqual(run_script.call_args_list[1].args, ("sync_google_drive.py",))
-            self.assertTrue(run_script.call_args_list[1].kwargs["capture_output"])
-            self.assertEqual(
-                run_script.call_args_list[2].args,
-                (
-                    "publish_outputs.py",
-                    "--only",
-                    "GoogleDrive",
-                    "--only",
-                    "Markdown",
-                    "--github-only",
-                ),
+                publish.call_args.kwargs,
+                {"only": (Path("GoogleDrive"), Path("Markdown")), "github_only": True},
             )
             state = json.loads(
                 (root / "Markdown" / ".transcription-state.json").read_text(
@@ -569,6 +617,51 @@ class PipelineConfigurationTests(unittest.TestCase):
         write_environment.assert_called_once_with(
             {
                 "REMARKABLE_SOURCE_CHANGED": False,
+                "REMARKABLE_RENDER_REQUIRED": False,
+                "GOOGLE_DRIVE_SOURCE_CHANGED": True,
+            }
+        )
+
+    def test_sync_triggers_retroactive_markdown_upgrade_when_format_version_changes(self):
+        """Re-run transcription offline when MARKDOWN_FORMAT_VERSION increases."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            markdown = root / "Markdown"
+            markdown.mkdir()
+            (markdown / ".transcription-state.json").write_text(
+                json.dumps(
+                    {
+                        "_rendered_sources": ["reMarkable"],
+                        REMARKABLE_RENDER_VERSION_KEY: REMARKABLE_RENDER_VERSION,
+                        "Google Drive/Note.pdf": {"note_hash": "old", "complete": True},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with (
+                patch.dict(
+                    "os.environ",
+                    {
+                        "REMARKABLE_ENABLED": "true",
+                        "GOOGLE_DRIVE_ENABLED": "true",
+                    },
+                    clear=True,
+                ),
+                patch("scripts.run_pipeline.REPOSITORY_ROOT", root),
+                patch("scripts.run_pipeline._restore_archive"),
+                patch(
+                    "scripts.run_pipeline._prepare_rmapi",
+                    return_value=(Path("rmapi"), Path("config")),
+                ),
+                patch("scripts.run_pipeline._sync_remarkable", return_value=False),
+                patch("scripts.run_pipeline._sync_google_drive", return_value=False),
+                patch("scripts.run_pipeline._write_github_environment") as write_environment,
+            ):
+                sync_sources()
+
+        write_environment.assert_called_once_with(
+            {
+                "REMARKABLE_SOURCE_CHANGED": True,
                 "REMARKABLE_RENDER_REQUIRED": False,
                 "GOOGLE_DRIVE_SOURCE_CHANGED": True,
             }
@@ -594,8 +687,11 @@ class PipelineConfigurationTests(unittest.TestCase):
                     clear=True,
                 ),
                 patch("scripts.run_pipeline.REPOSITORY_ROOT", root),
-                patch("scripts.run_pipeline._run_script"),
-                patch("scripts.run_pipeline._prepare_rmapi", return_value=(Path("rmapi"), Path("config"))),
+                patch("scripts.run_pipeline._restore_archive"),
+                patch(
+                    "scripts.run_pipeline._prepare_rmapi",
+                    return_value=(Path("rmapi"), Path("config")),
+                ),
                 patch("scripts.run_pipeline._sync_remarkable", return_value=False),
                 patch("scripts.run_pipeline._write_github_environment") as write_environment,
             ):
@@ -621,28 +717,20 @@ class PipelineConfigurationTests(unittest.TestCase):
                         "REMARKABLE_ENABLED": "true",
                         "REMARKABLE_SOURCE_CHANGED": "true",
                         "REMARKABLE_RENDER_REQUIRED": "true",
-                        "REMARKABLE_TOKEN_JSON": "obsolete-plugin-token",
                         "OUTPUT_GITHUB_REPOSITORY": "private-owner/private-writings",
                     },
                     clear=True,
                 ),
                 patch("scripts.run_pipeline.REPOSITORY_ROOT", root),
-                patch("scripts.run_pipeline._reset_directory"),
-                patch("scripts.run_pipeline._render_remarks") as render_remarks,
-                patch("scripts.run_pipeline._run_script") as run_script,
+                patch("scripts.run_pipeline._render_remarkable_incremental") as render_rm,
+                patch("scripts.run_pipeline._publish_archive") as publish,
             ):
                 render_changed_sources()
-                render_remarks.assert_called_once()
+                render_rm.assert_called_once()
+                publish.assert_called_once()
                 self.assertEqual(
-                    run_script.call_args_list[-1].args,
-                    (
-                        "publish_outputs.py",
-                        "--only",
-                        "reMarkable",
-                        "--only",
-                        "Markdown",
-                        "--github-only",
-                    ),
+                    publish.call_args.kwargs,
+                    {"only": (Path("reMarkable"), Path("Markdown")), "github_only": True},
                 )
                 state = json.loads(
                     (root / "Markdown" / ".transcription-state.json").read_text(
@@ -656,11 +744,6 @@ class PipelineConfigurationTests(unittest.TestCase):
 
     def test_transcription_failure_checkpoints_markdown_to_github(self):
         """Publish saved Gemini page progress before propagating a failed stage."""
-        def run_script(script, *_arguments, **_kwargs):
-            if script == "transcribe_pdfs.py":
-                raise subprocess.CalledProcessError(1, [script])
-            return ""
-
         with (
             patch.dict(
                 "os.environ",
@@ -674,13 +757,16 @@ class PipelineConfigurationTests(unittest.TestCase):
                 },
                 clear=True,
             ),
-            patch("scripts.run_pipeline._run_script", side_effect=run_script),
+            patch(
+                "scripts.run_pipeline._transcribe_sources",
+                side_effect=RuntimeError("Gemini failure"),
+            ),
             patch("scripts.run_pipeline._publish_checkpoint") as publish_checkpoint,
-            self.assertRaises(subprocess.CalledProcessError),
+            self.assertRaises(RuntimeError),
         ):
             transcribe_changed_sources()
 
-        publish_checkpoint.assert_called_once_with("--only", "Markdown")
+        publish_checkpoint.assert_called_once_with("Markdown")
 
     def test_sync_retries_a_persisted_pending_source_even_when_unchanged(self):
         """Do not lose work after source snapshots were published but Gemini failed."""
@@ -702,19 +788,15 @@ class PipelineConfigurationTests(unittest.TestCase):
                     clear=True,
                 ),
                 patch("scripts.run_pipeline.REPOSITORY_ROOT", root),
-                patch(
-                    "scripts.run_pipeline._run_script",
-                    side_effect=[
-                        "",
-                        "Synced 2 latest Google Drive PDF(s).\n"
-                        "GOOGLE_DRIVE_SOURCE_CHANGED=false",
-                    ],
-                ) as run_script,
+                patch("scripts.run_pipeline._restore_archive") as restore,
+                patch("scripts.run_pipeline._sync_google_drive", return_value=False),
+                patch("scripts.run_pipeline._publish_archive") as publish,
                 patch("scripts.run_pipeline._write_github_environment") as write_environment,
             ):
                 sync_sources()
 
-        self.assertEqual(len(run_script.call_args_list), 2)
+        restore.assert_called_once()
+        publish.assert_not_called()
         write_environment.assert_called_once_with(
             {
                 "REMARKABLE_SOURCE_CHANGED": False,
@@ -723,10 +805,135 @@ class PipelineConfigurationTests(unittest.TestCase):
             }
         )
 
-    def test_new_remarkable_snapshot_is_checkpointed_and_requires_rendering(self):
-        """Publish source data and invalidate any old PDFs as soon as raw data changes."""
+    def test_sync_triggers_retroactive_markdown_upgrade_when_format_version_changes(self):
+        """Re-run transcription offline when MARKDOWN_FORMAT_VERSION increases."""
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
+            markdown = root / "Markdown"
+            markdown.mkdir()
+            (markdown / ".transcription-state.json").write_text(
+                json.dumps(
+                    {
+                        "_rendered_sources": ["reMarkable"],
+                        REMARKABLE_RENDER_VERSION_KEY: REMARKABLE_RENDER_VERSION,
+                        "Google Drive/Note.pdf": {"note_hash": "old", "complete": True},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with (
+                patch.dict(
+                    "os.environ",
+                    {
+                        "REMARKABLE_ENABLED": "true",
+                        "GOOGLE_DRIVE_ENABLED": "true",
+                    },
+                    clear=True,
+                ),
+                patch("scripts.run_pipeline.REPOSITORY_ROOT", root),
+                patch("scripts.run_pipeline._restore_archive"),
+                patch(
+                    "scripts.run_pipeline._prepare_rmapi",
+                    return_value=(Path("rmapi"), Path("config")),
+                ),
+                patch("scripts.run_pipeline._sync_remarkable", return_value=False),
+                patch("scripts.run_pipeline._sync_google_drive", return_value=False),
+                patch("scripts.run_pipeline._write_github_environment") as write_environment,
+            ):
+                sync_sources()
+
+        write_environment.assert_called_once_with(
+            {
+                "REMARKABLE_SOURCE_CHANGED": True,
+                "REMARKABLE_RENDER_REQUIRED": False,
+                "GOOGLE_DRIVE_SOURCE_CHANGED": True,
+            }
+        )
+
+    def test_sync_detects_untranscribed_google_drive_pdfs_without_new_downloads(self):
+        """Ensure existing Google Drive PDFs missing from state still trigger transcription."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            drive_dir = root / "GoogleDrive"
+            drive_dir.mkdir()
+            (drive_dir / "BooxNote.pdf").write_bytes(b"pdf")
+            with (
+                patch.dict(
+                    "os.environ",
+                    {
+                        "REMARKABLE_ENABLED": "false",
+                        "GOOGLE_DRIVE_ENABLED": "true",
+                    },
+                    clear=True,
+                ),
+                patch("scripts.run_pipeline.REPOSITORY_ROOT", root),
+                patch("scripts.run_pipeline._restore_archive"),
+                patch("scripts.run_pipeline._sync_google_drive", return_value=False),
+                patch("scripts.run_pipeline._publish_archive"),
+                patch("scripts.run_pipeline._write_github_environment") as write_environment,
+            ):
+                sync_sources()
+
+        write_environment.assert_called_once_with(
+            {
+                "REMARKABLE_SOURCE_CHANGED": False,
+                "REMARKABLE_RENDER_REQUIRED": False,
+                "GOOGLE_DRIVE_SOURCE_CHANGED": True,
+            }
+        )
+
+    def test_sync_triggers_retroactive_markdown_upgrade_when_format_version_changes(self):
+        """Re-run transcription offline when MARKDOWN_FORMAT_VERSION increases."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            markdown = root / "Markdown"
+            markdown.mkdir()
+            (markdown / ".transcription-state.json").write_text(
+                json.dumps(
+                    {
+                        "_rendered_sources": ["reMarkable"],
+                        REMARKABLE_RENDER_VERSION_KEY: REMARKABLE_RENDER_VERSION,
+                        "Google Drive/Note.pdf": {"note_hash": "old", "complete": True},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with (
+                patch.dict(
+                    "os.environ",
+                    {
+                        "REMARKABLE_ENABLED": "true",
+                        "GOOGLE_DRIVE_ENABLED": "true",
+                    },
+                    clear=True,
+                ),
+                patch("scripts.run_pipeline.REPOSITORY_ROOT", root),
+                patch("scripts.run_pipeline._restore_archive"),
+                patch(
+                    "scripts.run_pipeline._prepare_rmapi",
+                    return_value=(Path("rmapi"), Path("config")),
+                ),
+                patch("scripts.run_pipeline._sync_remarkable", return_value=False),
+                patch("scripts.run_pipeline._sync_google_drive", return_value=False),
+                patch("scripts.run_pipeline._write_github_environment") as write_environment,
+            ):
+                sync_sources()
+
+        write_environment.assert_called_once_with(
+            {
+                "REMARKABLE_SOURCE_CHANGED": True,
+                "REMARKABLE_RENDER_REQUIRED": False,
+                "GOOGLE_DRIVE_SOURCE_CHANGED": True,
+            }
+        )
+
+    def test_new_remarkable_snapshot_is_checkpointed_and_requires_rendering(self):
+        """Publish source data and invalidate render marker as soon as raw data changes."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            raw_rm = root / "Raw" / "reMarkable"
+            raw_rm.mkdir(parents=True)
+            (raw_rm / "note.rmdoc").write_bytes(b"archive")
             state_directory = root / "Markdown"
             state_directory.mkdir()
             (state_directory / ".transcription-state.json").write_text(
@@ -743,25 +950,22 @@ class PipelineConfigurationTests(unittest.TestCase):
                     clear=True,
                 ),
                 patch("scripts.run_pipeline.REPOSITORY_ROOT", root),
-                patch("scripts.run_pipeline._prepare_rmapi", return_value=("rmapi", root / "config")),
+                patch("scripts.run_pipeline._restore_archive"),
+                patch(
+                    "scripts.run_pipeline._prepare_rmapi",
+                    return_value=(Path("rmapi"), root / "config"),
+                ),
                 patch("scripts.run_pipeline._sync_remarkable", return_value=True),
-                patch("scripts.run_pipeline._run_script", side_effect=["", "", ""]) as run_script,
+                patch("scripts.run_pipeline._publish_archive") as publish,
                 patch("scripts.run_pipeline._write_github_environment") as write_environment,
             ):
                 sync_sources()
 
+            self.assertTrue((root / "Raw" / ".remarkable-source-state.json").is_file())
+            publish.assert_called_once()
             self.assertEqual(
-                run_script.call_args_list[1].args,
-                (
-                    "remarkable_source_hash.py",
-                    "Raw/reMarkable",
-                    "Raw/.remarkable-source-state.json",
-                    "--update",
-                ),
-            )
-            self.assertEqual(
-                run_script.call_args_list[2].args,
-                ("publish_outputs.py", "--only", "Raw", "--only", "Markdown"),
+                publish.call_args.kwargs,
+                {"only": (Path("Raw"), Path("Markdown")), "github_only": False},
             )
             state = json.loads(
                 (state_directory / ".transcription-state.json").read_text(
@@ -779,7 +983,7 @@ class PipelineConfigurationTests(unittest.TestCase):
         )
 
     def test_pending_remarkable_transcription_reuses_published_render(self):
-        """Resume Gemini with persisted PDFs instead of rebuilding the Remarks image."""
+        """Resume Gemini with persisted PDFs instead of invoking the render stage."""
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             state_directory = root / "Markdown"
@@ -804,15 +1008,19 @@ class PipelineConfigurationTests(unittest.TestCase):
                     clear=True,
                 ),
                 patch("scripts.run_pipeline.REPOSITORY_ROOT", root),
-                patch("scripts.run_pipeline._prepare_rmapi", return_value=("rmapi", root / "config")),
+                patch("scripts.run_pipeline._restore_archive") as restore,
+                patch(
+                    "scripts.run_pipeline._prepare_rmapi",
+                    return_value=(Path("rmapi"), root / "config"),
+                ),
                 patch("scripts.run_pipeline._sync_remarkable", return_value=False),
-                patch("scripts.run_pipeline._run_script", return_value="") as run_script,
+                patch("scripts.run_pipeline._publish_archive") as publish,
                 patch("scripts.run_pipeline._write_github_environment") as write_environment,
             ):
                 sync_sources()
 
-            self.assertEqual(len(run_script.call_args_list), 1)
-            self.assertEqual(run_script.call_args.args, ("publish_outputs.py", "--restore"))
+            restore.assert_called_once()
+            publish.assert_not_called()
             write_environment.assert_called_once_with(
                 {
                     "REMARKABLE_SOURCE_CHANGED": True,
@@ -831,43 +1039,10 @@ class PipelineConfigurationTests(unittest.TestCase):
                     },
                     clear=True,
                 ),
-                patch("scripts.run_pipeline._run_script") as render_commands,
+                patch("scripts.run_pipeline._render_remarkable_incremental") as render_rm,
             ):
                 render_changed_sources()
-            render_commands.assert_not_called()
-
-    def test_successful_render_is_published_before_gemini(self):
-        """Persist rendered PDFs and their marker before a later Gemini-stage failure."""
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            with (
-                patch.dict(
-                    "os.environ",
-                    {
-                        "REMARKABLE_ENABLED": "true",
-                        "REMARKABLE_SOURCE_CHANGED": "true",
-                        "REMARKABLE_RENDER_REQUIRED": "true",
-                    },
-                    clear=True,
-                ),
-                patch("scripts.run_pipeline.REPOSITORY_ROOT", root),
-                patch("scripts.run_pipeline._runner_temp", return_value=root / "temp"),
-                patch("scripts.run_pipeline._render_remarks") as render_remarks,
-                patch("scripts.run_pipeline._run_script") as run_script,
-            ):
-                render_changed_sources()
-
-            render_remarks.assert_called_once()
-            self.assertEqual(
-                run_script.call_args_list[-1].args,
-                ("publish_outputs.py", "--only", "reMarkable", "--only", "Markdown"),
-            )
-            state = json.loads(
-                (root / "Markdown" / ".transcription-state.json").read_text(
-                    encoding="utf-8"
-                )
-            )
-            self.assertEqual(state["_rendered_sources"], ["reMarkable"])
+            render_rm.assert_not_called()
 
     def test_rmapi_does_not_reuse_a_short_lived_user_token(self):
         """Let each fresh runner obtain a new user token from the device token."""
@@ -900,13 +1075,17 @@ class PipelineConfigurationTests(unittest.TestCase):
             destination.mkdir(parents=True)
             existing_document = destination / "existing.rmdoc"
             existing_document.write_bytes(b"previously restored export")
+            from scripts.remarkable_source_hash import save_source_fingerprint
+
+            save_source_fingerprint(
+                destination, root / "Raw" / ".remarkable-source-state.json"
+            )
             config_file = root / "rmapi-config"
             config_file.write_text("device token", encoding="utf-8")
 
             with (
                 patch("scripts.run_pipeline.REPOSITORY_ROOT", root),
                 patch("scripts.run_pipeline._run") as run_rmapi,
-                patch("scripts.run_pipeline._run_script", return_value="false") as hash_source,
             ):
                 changed = _sync_remarkable(Path("rmapi"), config_file)
                 self.assertTrue(existing_document.is_file())
@@ -917,12 +1096,6 @@ class PipelineConfigurationTests(unittest.TestCase):
         self.assertIn("-i", command)
         self.assertEqual(command[command.index("-o") + 1], str(destination))
         self.assertEqual(run_rmapi.call_args.kwargs["env"]["RMAPI_CONFIG"], str(config_file))
-        hash_source.assert_called_once_with(
-            "remarkable_source_hash.py",
-            "Raw/reMarkable",
-            "Raw/.remarkable-source-state.json",
-            capture_output=True,
-        )
 
     def test_failed_incremental_remarkable_sync_keeps_snapshot_for_retry(self):
         """Keep the old and any completed downloads in place when mget fails."""
@@ -937,13 +1110,11 @@ class PipelineConfigurationTests(unittest.TestCase):
             with (
                 patch("scripts.run_pipeline.REPOSITORY_ROOT", root),
                 patch("scripts.run_pipeline._run", side_effect=failure),
-                patch("scripts.run_pipeline._run_script") as hash_source,
                 self.assertRaises(subprocess.CalledProcessError),
             ):
                 _sync_remarkable(Path("rmapi"), root / "rmapi-config")
-                self.assertTrue(existing_document.is_file())
 
-        hash_source.assert_not_called()
+            self.assertTrue(existing_document.is_file())
 
     def test_rmapi_config_drops_a_cached_short_lived_user_token(self):
         """Renew session credentials even when an existing config contains one."""

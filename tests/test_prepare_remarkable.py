@@ -1,19 +1,22 @@
-"""Tests for safe extraction and preparation of reMarkable source archives."""
+"""Tests for safe extraction, UUID deduplication, and staging of reMarkable archives."""
 
+import json
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
 
 from scripts.prepare_remarkable import (
+    discover_remarkable_documents,
     prepare_remarkable,
     remarkable_document_paths,
     split_remarkable_documents,
+    stage_selected_documents,
 )
 
 
 class PrepareRemarkableTests(unittest.TestCase):
-    """Check archive extraction and copying of already-expanded source files."""
+    """Check archive extraction, UUID deduplication, and isolated staging."""
 
     def test_extracts_notebook_files_into_xochitl_root_and_ignores_zip_slip_paths(self):
         """Expose metadata at the root where Remarks searches for Xochitl files."""
@@ -64,6 +67,76 @@ class PrepareRemarkableTests(unittest.TestCase):
                 remarkable_document_paths(source),
                 {"abc": Path("Work/Projects/Typed note")},
             )
+
+    def test_deduplicates_moved_or_renamed_archives_by_uuid_and_last_modified(self):
+        """Select the newer archive when Raw/reMarkable retains an older moved copy."""
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "Raw" / "reMarkable"
+            old_archive = source / "Z_OldFolder" / "Old Name.rmdoc"
+            new_archive = source / "A_NewFolder" / "New Name.rmdoc"
+            old_archive.parent.mkdir(parents=True)
+            new_archive.parent.mkdir(parents=True)
+            with zipfile.ZipFile(old_archive, "w") as zf:
+                zf.writestr(
+                    "doc-1.metadata",
+                    json.dumps({"lastModified": "1700000000000", "visibleName": "Old Name"}),
+                )
+            with zipfile.ZipFile(new_archive, "w") as zf:
+                zf.writestr(
+                    "doc-1.metadata",
+                    json.dumps({"lastModified": "1700000999000", "visibleName": "New Name"}),
+                )
+
+            discovered = discover_remarkable_documents(source)
+
+            self.assertEqual(len(discovered), 1)
+            self.assertEqual(discovered["doc-1"].logical_path, Path("A_NewFolder/New Name"))
+            self.assertEqual(
+                discovered["doc-1"].seen_archives,
+                ("A_NewFolder/New Name.rmdoc", "Z_OldFolder/Old Name.rmdoc"),
+            )
+
+    def test_newly_added_archive_path_breaks_equal_timestamp_ties_on_move(self):
+        """Prefer the newly seen archive path if a folder move kept lastModified unchanged."""
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "Raw" / "reMarkable"
+            old_archive = source / "Z_Old" / "Note.rmdoc"
+            new_archive = source / "A_New" / "Note.rmdoc"
+            old_archive.parent.mkdir(parents=True)
+            new_archive.parent.mkdir(parents=True)
+            for path in (old_archive, new_archive):
+                with zipfile.ZipFile(path, "w") as zf:
+                    zf.writestr("doc-1.metadata", json.dumps({"lastModified": "100"}))
+
+            discovered = discover_remarkable_documents(
+                source,
+                previous_documents={
+                    "doc-1": {"seen_archives": ["Z_Old/Note.rmdoc"]}
+                },
+            )
+
+            self.assertEqual(discovered["doc-1"].logical_path, Path("A_New/Note"))
+
+    def test_stages_selected_documents_directly_into_isolated_directories(self):
+        """Extract only requested documents directly without an intermediate full copy."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "Raw" / "reMarkable"
+            for doc_id, name in (("keep-id", "Changed"), ("skip-id", "Unchanged")):
+                archive = source / f"{name}.rmdoc"
+                archive.parent.mkdir(parents=True, exist_ok=True)
+                with zipfile.ZipFile(archive, "w") as zf:
+                    zf.writestr(f"{doc_id}.metadata", "{}")
+                    zf.writestr(f"{doc_id}/page.rm", "strokes")
+
+            discovered = discover_remarkable_documents(source)
+            staged = stage_selected_documents(
+                source, [discovered["keep-id"]], root / "staging"
+            )
+
+            self.assertEqual(staged, [root / "staging" / "keep-id"])
+            self.assertTrue((root / "staging" / "keep-id" / "keep-id.metadata").is_file())
+            self.assertFalse((root / "staging" / "skip-id").exists())
 
     def test_splits_documents_with_only_their_own_page_files(self):
         """Give each Remarks invocation one matching metadata and page namespace."""

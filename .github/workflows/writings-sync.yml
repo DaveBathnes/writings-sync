@@ -95,11 +95,11 @@ jobs:
           key: remarks-image-${{ runner.os }}-${{ runner.arch }}-2b0caff897bb0d6dda57f6dc1b0e2fb08f73f051-78cc855faf4382e44b781c23bf9f456b924ef0e2-fontconfig-v1
 
       - name: Set up Nix for Remarks
-        if: env.REMARKABLE_RENDER_REQUIRED == 'true'
+        if: env.REMARKABLE_RENDER_REQUIRED == 'true' && steps.remarks-image-cache.outputs.cache-hit != 'true'
         uses: DeterminateSystems/nix-installer-action@v23
 
       - name: Cache Nix build outputs
-        if: env.REMARKABLE_RENDER_REQUIRED == 'true'
+        if: env.REMARKABLE_RENDER_REQUIRED == 'true' && steps.remarks-image-cache.outputs.cache-hit != 'true'
         uses: DeterminateSystems/magic-nix-cache-action@84c0677f58dcedf3b91f8223ce36a9ea5b3c84b7 # v15
 
       - name: Render changed reMarkable documents
@@ -128,6 +128,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
           GEMINI_MIN_REQUEST_INTERVAL_SECONDS: ${{ vars.GEMINI_MIN_REQUEST_INTERVAL_SECONDS }}
+          GEMINI_PAGES_PER_BATCH: ${{ vars.GEMINI_PAGES_PER_BATCH }}
           OUTPUT_GITHUB_REPOSITORY: ${{ secrets.OUTPUT_GITHUB_REPOSITORY }}
           OUTPUT_GITHUB_TOKEN: ${{ secrets.OUTPUT_GITHUB_TOKEN }}
         run: python scripts/run_pipeline.py transcribe
@@ -146,4 +147,3 @@ jobs:
           OUTPUT_GITHUB_TOKEN: ${{ secrets.OUTPUT_GITHUB_TOKEN }}
           FORCE_OUTPUT_PUBLISH: ${{ github.event_name == 'workflow_dispatch' }}
         run: python scripts/run_pipeline.py publish
-

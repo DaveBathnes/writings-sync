@@ -4,48 +4,52 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import io
+from itertools import zip_longest
 import json
 import os
 import re
 import shutil
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Mapping
 
 if __package__:
+    from .common import (
+        read_json_dict,
+        safe_component,
+        safe_relative_path,
+        write_json_atomic,
+    )
     from .integrations.gemini import (
         GeminiTranscriber,
         TransientGeminiError,
+        _gemini_pages_per_batch,
         _is_transient_gemini_error,
     )
     from .publish_remarkable_pdfs import format_typed_pages
 else:
+    from common import (
+        read_json_dict,
+        safe_component,
+        safe_relative_path,
+        write_json_atomic,
+    )
     from integrations.gemini import (
         GeminiTranscriber,
         TransientGeminiError,
+        _gemini_pages_per_batch,
         _is_transient_gemini_error,
     )
     from publish_remarkable_pdfs import format_typed_pages
 
 
 PENDING_SOURCES_KEY = "_pending_sources"
-MARKDOWN_FORMAT_VERSION = 2
-DEFAULT_GEMINI_MODEL = "gemini-4-hydrogen"
-
-
-def _safe_component(value: str) -> str:
-    """Convert a note path component into a portable, non-reserved filename part."""
-    value = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", value).strip().rstrip(".")
-    if not value or value in {".", ".."}:
-        value = "untitled"
-    if re.fullmatch(r"(?i)(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", value):
-        value = f"_{value}"
-    return value
-
-
-def _safe_relative_path(relative: Path) -> Path:
-    """Sanitize every component of a relative path before writing generated files."""
-    return Path(*(_safe_component(part) for part in relative.parts))
+MARKDOWN_FORMAT_VERSION_KEY = "_markdown_format_version"
+MARKDOWN_FORMAT_VERSION = 3
+DEFAULT_GEMINI_MODEL = "gemini-4-carbon"
+_safe_component = safe_component
+_safe_relative_path = safe_relative_path
+_write_json = write_json_atomic
 
 
 def _split_frontmatter(markdown: str) -> tuple[dict[str, Any], str]:
@@ -66,36 +70,101 @@ def _split_frontmatter(markdown: str) -> tuple[dict[str, Any], str]:
     return {}, markdown
 
 
+_HEADING = re.compile(r"^(#{1,6})(\s+\S.*)$")
+_BLANK_PAGE_MARKER = "[No readable text on this page.]"
+
+
+def normalize_headings(text: str, top_level: int = 2) -> str:
+    """Shift headings so the shallowest one is `top_level`, leaving the title as the only H1."""
+    lines = text.splitlines()
+    in_fence = False
+    levels = []
+    for line in lines:
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+        elif not in_fence and (match := _HEADING.match(line)):
+            levels.append(len(match.group(1)))
+    if not levels or min(levels) >= top_level:
+        return text
+    shift = top_level - min(levels)
+    in_fence = False
+    result = []
+    for line in lines:
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+        elif not in_fence and (match := _HEADING.match(line)):
+            line = "#" * min(len(match.group(1)) + shift, 6) + match.group(2)
+        result.append(line)
+    return "\n".join(result)
+
+
+def _strip_duplicate_title(text: str, title: str) -> str:
+    """Remove a leading Markdown heading if it simply repeats the document title."""
+    lines = text.splitlines()
+    if not lines:
+        return text
+    match = _HEADING.match(lines[0].strip())
+    if match and match.group(2).strip().casefold() == title.strip().casefold():
+        return "\n".join(lines[1:]).lstrip("\n")
+    return text
+
+
 def format_page_transcriptions(pages: list[tuple[int, str]]) -> str:
-    """Format page text with explicit separators, including blank pages."""
+    """Join non-empty page transcriptions into one continuous Markdown document."""
     sections = []
-    for page_number, text in pages:
-        content = text.strip() or "[No readable text on this page.]"
-        sections.append(f"### Page {page_number}\n\n{content}")
-    return "\n\n---\n\n".join(sections)
+    for _page_number, text in pages:
+        content = text.strip()
+        if not content or content == _BLANK_PAGE_MARKER:
+            continue
+        sections.append(normalize_headings(content))
+    return "\n\n".join(sections)
 
 
-def _render_pdf_pages(pdf_path: Path, image_dir: Path, dpi: int = 144) -> list[Path]:
-    """Render each PDF page as a JPEG image and return the generated image paths."""
+def _render_pdf_pages(
+    pdf_path: Path,
+    image_dir: Path,
+    dpi: int = 144,
+    reuse_existing: bool = False,
+) -> list[Path]:
+    """Render each PDF page directly to JPEG, reusing intact images when unchanged."""
     try:
         import pymupdf as fitz
         from PIL import Image
     except ImportError as exc:
         raise RuntimeError("Install the packages listed in requirements.txt") from exc
 
-    image_dir.mkdir(parents=True, exist_ok=True)
-    rendered: list[Path] = []
     scale = dpi / 72
+    matrix = fitz.Matrix(scale, scale)
     with fitz.open(pdf_path) as document:
-        for index, page in enumerate(document, start=1):
-            pixmap = page.get_pixmap(matrix=fitz.Matrix(scale, scale), alpha=False)
-            image_path = image_dir / f"page-{index:03d}.jpg"
-            with Image.open(io.BytesIO(pixmap.tobytes("png"))) as image:
-                image.convert("RGB").save(image_path, "JPEG", quality=88, optimize=True)
-            rendered.append(image_path)
-    if not rendered:
-        raise RuntimeError(f"PDF contains no pages: {pdf_path}")
-    return rendered
+        page_count = len(document)
+        if page_count == 0:
+            raise RuntimeError(f"PDF contains no pages: {pdf_path}")
+
+        expected = [
+            image_dir / f"page-{index:03d}.jpg"
+            for index in range(1, page_count + 1)
+        ]
+        if image_dir.is_dir():
+            expected_names = {path.name for path in expected}
+            for stale_image in image_dir.glob("page-*.jpg"):
+                if stale_image.name not in expected_names and not stale_image.is_symlink():
+                    stale_image.unlink()
+
+        if reuse_existing and all(
+            path.is_file() and path.stat().st_size > 0 for path in expected
+        ):
+            return expected
+
+        image_dir.mkdir(parents=True, exist_ok=True)
+        for page, image_path in zip(document, expected):
+            if reuse_existing and image_path.is_file() and image_path.stat().st_size > 0:
+                continue
+            pixmap = page.get_pixmap(matrix=matrix, alpha=False)
+            image = Image.frombytes(
+                "RGB", (pixmap.width, pixmap.height), pixmap.samples
+            )
+            image.save(image_path, "JPEG", quality=88, optimize=True)
+        return expected
 
 
 def _find_pdf_files(source_dir: Path) -> list[Path]:
@@ -107,22 +176,35 @@ def _find_pdf_files(source_dir: Path) -> list[Path]:
     )
 
 
-def _load_native_markdown(remarks_dir: Path | None, pdf_path: Path) -> tuple[dict[str, Any], str]:
-    """Load matching Remarks Markdown and return its metadata and body if available."""
-    if remarks_dir is None or not remarks_dir.is_dir():
-        return {}, ""
+def _load_native_markdown(
+    remarks_dir: Path | None,
+    output_dir: Path,
+    relative_parent: Path,
+    pdf_path: Path,
+) -> tuple[dict[str, Any], str]:
+    """Load folder-scoped Remarks Markdown from live output or persisted sidecars."""
     pdf_stem = pdf_path.stem.casefold()
-    candidates = sorted(
-        path
-        for path in remarks_dir.rglob("*")
-        if path.is_file()
-        and path.suffix.casefold() == ".md"
-        and path.stem.casefold() in {pdf_stem, f"{pdf_stem} _obsidian"}
-    )
-    if not candidates:
-        return {}, ""
-    text = candidates[0].read_text(encoding="utf-8")
-    return _split_frontmatter(text)
+    valid_stems = {pdf_stem, f"{pdf_stem} _obsidian"}
+
+    candidate_dirs = [output_dir / ".remarkable-typed-text" / relative_parent]
+    if remarks_dir is not None and remarks_dir.is_dir():
+        candidate_dirs.insert(0, remarks_dir / relative_parent)
+        if relative_parent != Path("."):
+            candidate_dirs.append(remarks_dir)
+
+    for folder in candidate_dirs:
+        if not folder.is_dir():
+            continue
+        matches = sorted(
+            path
+            for path in folder.iterdir()
+            if path.is_file()
+            and path.suffix.casefold() == ".md"
+            and path.stem.casefold() in valid_stems
+        )
+        if matches:
+            return _split_frontmatter(matches[0].read_text(encoding="utf-8"))
+    return {}, ""
 
 
 def _load_prior_page_transcriptions(note_path: Path) -> dict[str, str]:
@@ -168,14 +250,8 @@ def _load_typed_text(
         if not marker_directory.is_dir():
             continue
         for marker in sorted(marker_directory.glob("*.typed-text.json")):
-            try:
-                payload = json.loads(marker.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            if (
-                not isinstance(payload, dict)
-                or str(payload.get("title", "")).casefold() != title.casefold()
-            ):
+            payload = read_json_dict(marker)
+            if str(payload.get("title", "")).casefold() != title.casefold():
                 continue
             try:
                 return format_typed_pages(payload.get("pages"))
@@ -184,33 +260,62 @@ def _load_typed_text(
     return ""
 
 
-def _load_google_drive_metadata(google_drive_dir: Path, pdf_path: Path) -> dict[str, Any]:
-    """Read the sync manifest entry associated with a Google Drive source PDF."""
-    index_path = google_drive_dir / ".google-drive-sync.json"
-    if not index_path.is_file():
-        return {}
-    try:
-        index = json.loads(index_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    if not isinstance(index, dict):
-        return {}
-    relative = pdf_path.relative_to(google_drive_dir).as_posix()
+def _active_typed_only_note_paths(
+    output_dir: Path, remarks_dir: Path | None
+) -> set[str]:
+    """Return lowercase output-relative paths of active typed-only reMarkable notes."""
+    protected: set[str] = set()
+    render_state = read_json_dict(output_dir / ".remarkable-render-state.json")
+    docs = render_state.get("documents", {})
+    if isinstance(docs, Mapping):
+        for entry in docs.values():
+            if isinstance(entry, Mapping) and entry.get("typed_only"):
+                rel = entry.get("typed_note_path")
+                if isinstance(rel, str) and rel:
+                    protected.add(f"remarkable/{rel}".casefold())
+
+    marker_roots = [output_dir / ".remarkable-typed-text"]
+    if remarks_dir is not None and remarks_dir.is_dir():
+        marker_roots.append(remarks_dir)
+    for root in marker_roots:
+        if not root.is_dir():
+            continue
+        for marker in root.rglob("*.typed-only.json"):
+            if not marker.is_file() or marker.is_symlink():
+                continue
+            payload = read_json_dict(marker)
+            title = safe_component(
+                str(payload.get("title") or marker.name.removesuffix(".typed-only.json"))
+            )
+            rel_parent = marker.relative_to(root).parent
+            note_rel = (Path("reMarkable") / rel_parent / f"{title}.md").as_posix()
+            protected.add(note_rel.casefold())
+    return protected
+
+
+def _load_google_drive_manifest(google_drive_dir: Path) -> dict[str, Any]:
+    """Load the Google Drive sync manifest once for all PDFs in a run."""
+    index = read_json_dict(google_drive_dir / ".google-drive-sync.json")
     files = index.get("files", {})
-    if not isinstance(files, dict):
-        return {}
+    return files if isinstance(files, dict) else {}
+
+
+def _load_google_drive_metadata(
+    google_drive_dir: Path,
+    pdf_path: Path,
+    manifest_files: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Read the sync manifest entry associated with a Google Drive source PDF."""
+    files = (
+        manifest_files
+        if manifest_files is not None
+        else _load_google_drive_manifest(google_drive_dir)
+    )
+    relative = pdf_path.relative_to(google_drive_dir).as_posix()
     metadata = files.get(relative, {})
     if not isinstance(metadata, dict):
         return {}
     return {key: value for key, value in metadata.items() if key != "md5_checksum"}
-
-
-def _write_json(path: Path, value: dict[str, Any]) -> None:
-    """Persist JSON through a temporary file so updates are atomic."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(temporary, path)
 
 
 def _pending_sources(state: dict[str, Any]) -> set[str]:
@@ -250,32 +355,36 @@ def _remove_stale_note_files(
         relative = PurePosixPath(relative_name)
         if relative.is_absolute() or any(part in {"", ".", ".."} for part in relative.parts):
             continue
-        safe_relative = _safe_relative_path(Path(*relative.parts))
+        safe_relative = safe_relative_path(Path(*relative.parts))
         note_path = note_root / safe_relative.with_suffix(".md")
         note_key = note_path.relative_to(output_dir).as_posix().casefold()
-        try:
-            note_path.resolve().relative_to(note_root.resolve())
-        except ValueError:
-            continue
-        if (
-            note_key not in active_note_paths
-            and note_path.is_file()
-            and not note_path.is_symlink()
-        ):
-            note_path.unlink()
+        if note_root.is_dir():
+            try:
+                note_path.resolve().relative_to(note_root.resolve())
+            except ValueError:
+                continue
+            if (
+                note_key not in active_note_paths
+                and note_path.is_file()
+                and not note_path.is_symlink()
+            ):
+                note_path.unlink()
         asset_path = asset_root / safe_relative.with_suffix("")
         asset_key = asset_path.relative_to(output_dir).as_posix().casefold()
-        try:
-            asset_path.resolve().relative_to(asset_root.resolve())
-        except ValueError:
-            continue
-        if (
-            asset_key not in active_asset_paths
-            and asset_path.is_dir()
-            and not asset_path.is_symlink()
-        ):
-            shutil.rmtree(asset_path)
+        if asset_root.is_dir():
+            try:
+                asset_path.resolve().relative_to(asset_root.resolve())
+            except ValueError:
+                continue
+            if (
+                asset_key not in active_asset_paths
+                and asset_path.is_dir()
+                and not asset_path.is_symlink()
+            ):
+                shutil.rmtree(asset_path)
         for parent, root in ((note_path.parent, note_root), (asset_path.parent, asset_root)):
+            if not root.is_dir():
+                continue
             while parent != root and parent.is_dir() and not parent.is_symlink():
                 try:
                     parent.rmdir()
@@ -304,14 +413,17 @@ def _build_markdown(
         pdf_reference = Path(os.path.relpath(pdf_path, note_path.parent)).as_posix()
     except ValueError:
         pdf_reference = pdf_path.as_posix()
-    metadata = dict(native_metadata)
+    metadata = {
+        key: value
+        for key, value in native_metadata.items()
+        if not str(key).casefold().startswith("scrybble_")
+    }
     metadata.update(
         {
             "title": title,
             "source": source,
             "source_pdf": pdf_reference,
             "pages": len(page_images),
-            "pdf_sha256": pdf_hash,
         }
     )
     if source_metadata.get("modified_time"):
@@ -321,24 +433,67 @@ def _build_markdown(
     if source_metadata.get("drive_file_id"):
         metadata["drive_file_id"] = source_metadata["drive_file_id"]
 
-    frontmatter = yaml.safe_dump(metadata, allow_unicode=True, sort_keys=False).rstrip()
-    content = native_body.strip() or f"# {title}"
-    transcript = format_page_transcriptions(page_transcriptions)
-    image_sections = []
-    for page_number, image_path in enumerate(page_images, start=1):
-        relative_image = Path(os.path.relpath(image_path, note_path.parent)).as_posix()
-        image_sections.append(f"### Page {page_number}\n\n![Page {page_number}](<{relative_image}>)")
-    images = "\n\n---\n\n".join(image_sections)
+    if page_images:
+        try:
+            metadata["page_images"] = Path(
+                os.path.relpath(page_images[0].parent, note_path.parent)
+            ).as_posix()
+        except ValueError:
+            pass
+    metadata["generated_by"] = "writings-sync (edits may be overwritten)"
 
-    warning = (
-        "> [!WARNING] **Do not edit this generated file**\n"
-        "> This file is generated from the source document and may be overwritten during a future sync.\n\n"
+    frontmatter = yaml.safe_dump(metadata, allow_unicode=True, sort_keys=False).rstrip()
+    native_lines = native_body.strip().splitlines()
+    if native_lines and re.match(r"^#\s", native_lines[0]):
+        native_lines = native_lines[1:]
+    typed = _strip_duplicate_title(
+        normalize_headings("\n".join(native_lines).strip()), title
     )
-    return (
-        f"---\n{frontmatter}\n---\n\n{warning}{content}\n\n"
-        f"## Handwriting transcription\n\n{transcript}\n\n"
-        f"## Original pages\n\n{images}\n"
+    transcript = _strip_duplicate_title(
+        format_page_transcriptions(page_transcriptions), title
     )
+    parts = [f"# {title}"]
+    if typed and transcript:
+        parts.append(f"{typed}\n\n---\n\n{transcript}")
+    elif typed:
+        parts.append(typed)
+    elif transcript:
+        parts.append(transcript)
+    body = "\n\n".join(parts)
+    return f"---\n{frontmatter}\n---\n\n{body}\n"
+
+
+@dataclass(frozen=True)
+class _PendingPdf:
+    """Hold precomputed metadata and hashes for a PDF needing Markdown generation."""
+
+    source: str
+    source_relative: Path
+    pdf_path: Path
+    note_path: Path
+    image_dir: Path
+    title: str
+    pdf_hash: str
+    input_hash: str
+    page_input_hash: str
+    note_hash: str
+    native_metadata: dict[str, Any]
+    native_body: str
+    has_native_typed_text: bool
+    source_metadata: dict[str, Any]
+    previous: dict[str, Any]
+
+
+def _interleave_pending_pdfs(
+    queues: list[list[_PendingPdf]],
+) -> list[_PendingPdf]:
+    """Alternate pending PDFs across sources so no single source starves another."""
+    interleaved: list[_PendingPdf] = []
+    for row in zip_longest(*queues):
+        for item in row:
+            if item is not None:
+                interleaved.append(item)
+    return interleaved
 
 
 def transcribe_pdf_sources(
@@ -354,32 +509,45 @@ def transcribe_pdf_sources(
     """Transcribe changed PDFs from both sources and return the number of notes updated."""
     transcriber: GeminiTranscriber | None = None
     state_path = output_dir / ".transcription-state.json"
-    try:
-        state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
-    except (OSError, json.JSONDecodeError):
-        state = {}
-    if not isinstance(state, dict):
-        state = {}
+    state = read_json_dict(state_path)
     processed = 0
 
     sources = [("Google Drive", google_drive_dir)] if include_google_drive else []
     if include_remarkable:
         sources.insert(0, ("reMarkable", remarkable_dir))
+
+    per_source_queues: list[list[_PendingPdf]] = []
+    deferred_sources: set[str] = set()
+    active_sources: list[str] = []
+
     for source, source_dir in sources:
         if not source_dir.is_dir():
             continue
+        active_sources.append(source)
         active_keys: set[str] = set()
-        active_note_paths: set[str] = set()
+        active_note_paths: set[str] = (
+            _active_typed_only_note_paths(output_dir, remarks_dir)
+            if source == "reMarkable"
+            else set()
+        )
         active_asset_paths: set[str] = set()
-        source_has_deferred_work = False
+        drive_manifest = (
+            _load_google_drive_manifest(google_drive_dir)
+            if source == "Google Drive"
+            else None
+        )
+        queue: list[_PendingPdf] = []
+
         for pdf_path in _find_pdf_files(source_dir):
             if pdf_path.name.casefold().endswith("_remarks.pdf"):
                 continue
             source_relative = pdf_path.relative_to(source_dir)
-            output_relative = _safe_relative_path(source_relative).with_suffix(".md")
+            output_relative = safe_relative_path(source_relative).with_suffix(".md")
             note_path = output_dir / source / output_relative
             native_metadata, native_body = (
-                _load_native_markdown(remarks_dir, pdf_path)
+                _load_native_markdown(
+                    remarks_dir, output_dir, source_relative.parent, pdf_path
+                )
                 if source == "reMarkable"
                 else ({}, "")
             )
@@ -392,17 +560,17 @@ def transcribe_pdf_sources(
                     persisted_metadata = {}
                 native_metadata = persisted_metadata
             source_metadata = (
-                _load_google_drive_metadata(google_drive_dir, pdf_path)
+                _load_google_drive_metadata(google_drive_dir, pdf_path, drive_manifest)
                 if source == "Google Drive"
                 else {}
             )
-            cache_input = hashlib.sha256()
+
             pdf_digest = hashlib.sha256()
             with pdf_path.open("rb") as pdf_file:
                 for chunk in iter(lambda: pdf_file.read(1024 * 1024), b""):
                     pdf_digest.update(chunk)
-                    cache_input.update(chunk)
             pdf_hash = pdf_digest.hexdigest()
+            cache_input = pdf_digest.copy()
             cache_input.update(native_body.encode("utf-8"))
             cache_input.update(
                 json.dumps(native_metadata, sort_keys=True, default=str).encode("utf-8")
@@ -419,12 +587,14 @@ def transcribe_pdf_sources(
             page_cache_input.update(source.encode("utf-8"))
             page_cache_input.update(title.encode("utf-8"))
             page_input_hash = page_cache_input.hexdigest()
+            has_native_typed_text = False
             if source == "reMarkable":
                 typed_text = _load_typed_text(
                     remarks_dir, output_dir, source_relative.parent, title
                 )
                 if typed_text:
                     native_body = f"# {title}\n\n{typed_text}"
+                    has_native_typed_text = True
             note_cache_input = hashlib.sha256()
             note_cache_input.update(input_hash.encode("utf-8"))
             note_cache_input.update(native_body.encode("utf-8"))
@@ -433,7 +603,7 @@ def transcribe_pdf_sources(
             previous = state.get(cache_key, {})
             if not isinstance(previous, dict):
                 previous = {}
-            image_relative = _safe_relative_path(source_relative).with_suffix("")
+            image_relative = safe_relative_path(source_relative).with_suffix("")
             image_dir = output_dir / "assets" / source / image_relative
             active_note_paths.add(note_path.relative_to(output_dir).as_posix().casefold())
             active_asset_paths.add(image_dir.relative_to(output_dir).as_posix().casefold())
@@ -445,114 +615,25 @@ def transcribe_pdf_sources(
             ):
                 continue
 
-            page_images = _render_pdf_pages(pdf_path, image_dir)
-            cached_pages = {}
-            previous_pages = previous.get("pages", {})
-            if (
-                previous.get("model") == model
-                and (
-                    previous.get("page_input_hash") == page_input_hash
-                    or (
-                        "page_input_hash" not in previous
-                        and previous.get("input_hash") == input_hash
-                    )
+            queue.append(
+                _PendingPdf(
+                    source=source,
+                    source_relative=source_relative,
+                    pdf_path=pdf_path,
+                    note_path=note_path,
+                    image_dir=image_dir,
+                    title=title,
+                    pdf_hash=pdf_hash,
+                    input_hash=input_hash,
+                    page_input_hash=page_input_hash,
+                    note_hash=note_hash,
+                    native_metadata=native_metadata,
+                    native_body=native_body,
+                    has_native_typed_text=has_native_typed_text,
+                    source_metadata=source_metadata,
+                    previous=previous,
                 )
-                and isinstance(previous_pages, dict)
-            ):
-                cached_pages = {
-                    str(page): text
-                    for page, text in previous_pages.items()
-                    if isinstance(text, str)
-                }
-                if not cached_pages:
-                    cached_pages = _load_prior_page_transcriptions(note_path)
-
-            page_transcriptions = []
-            transcription_deferred = False
-            for page_number, image_path in enumerate(page_images, start=1):
-                page_key = str(page_number)
-                if page_key in cached_pages:
-                    text = cached_pages[page_key]
-                else:
-                    if transcriber is None:
-                        transcriber = GeminiTranscriber(api_key, model)
-                    try:
-                        text = transcriber.transcribe_page(
-                            image_path,
-                            page_number,
-                            str(native_metadata.get("title") or pdf_path.stem),
-                            source,
-                        )
-                    except Exception as error:
-                        if not _is_transient_gemini_error(error):
-                            raise
-                        state[cache_key] = {
-                            "input_hash": input_hash,
-                            "page_input_hash": page_input_hash,
-                            "note_hash": note_hash,
-                            "model": model,
-                            "complete": False,
-                            "pages": cached_pages,
-                        }
-                        pending = _pending_sources(state)
-                        pending.add(source)
-                        source_has_deferred_work = True
-                        if getattr(error, "defer_remaining", False):
-                            pending.update(
-                                source_name for source_name, _ in sources
-                            )
-                        _store_pending_sources(state, pending)
-                        _write_json(state_path, state)
-                        print(
-                            f"Gemini is temporarily unavailable for "
-                            f"{source}/{source_relative.as_posix()} page {page_number}; "
-                            "saved completed pages and will resume on a later run."
-                        )
-                        if getattr(error, "defer_remaining", False):
-                            return processed
-                        transcription_deferred = True
-                        break
-                    cached_pages[page_key] = text
-                    state[cache_key] = {
-                        "input_hash": input_hash,
-                        "page_input_hash": page_input_hash,
-                        "note_hash": note_hash,
-                        "model": model,
-                        "complete": False,
-                        "pages": dict(cached_pages),
-                    }
-                    _write_json(state_path, state)
-                page_transcriptions.append((page_number, text))
-
-            if transcription_deferred:
-                continue
-
-            note_path.parent.mkdir(parents=True, exist_ok=True)
-            markdown = _build_markdown(
-                str(native_metadata.get("title") or pdf_path.stem),
-                source,
-                pdf_path,
-                note_path,
-                page_images,
-                page_transcriptions,
-                native_metadata,
-                native_body,
-                source_metadata,
-                pdf_hash,
             )
-            temporary_note = note_path.with_name(note_path.name + ".tmp")
-            temporary_note.write_text(markdown, encoding="utf-8")
-            os.replace(temporary_note, note_path)
-            state[cache_key] = {
-                "input_hash": input_hash,
-                "page_input_hash": page_input_hash,
-                "note_hash": note_hash,
-                "model": model,
-                "pages": dict(cached_pages),
-            }
-            _write_json(state_path, state)
-            processed += 1
-            print(f"Transcribed {source}/{source_relative.as_posix()} ({len(page_images)} page(s)).")
 
         stale_keys = {
             key
@@ -569,17 +650,176 @@ def transcribe_pdf_sources(
             active_note_paths,
             active_asset_paths,
         ):
-            _write_json(state_path, state)
+            write_json_atomic(state_path, state)
 
-        pending = _pending_sources(state)
-        source_was_pending = source in pending
-        if source_has_deferred_work:
-            pending.add(source)
-        else:
+        per_source_queues.append(queue)
+
+    for item in _interleave_pending_pdfs(per_source_queues):
+        source = item.source
+        cache_key = f"{source}/{item.source_relative.as_posix()}"
+        same_pdf_pages = (
+            item.previous.get("page_input_hash") == item.page_input_hash
+            or (
+                "page_input_hash" not in item.previous
+                and item.previous.get("input_hash") == item.input_hash
+            )
+        )
+        page_images = (
+            _render_pdf_pages(item.pdf_path, item.image_dir, reuse_existing=True)
+            if same_pdf_pages
+            else _render_pdf_pages(item.pdf_path, item.image_dir)
+        )
+        cached_pages: dict[str, str] = {}
+        previous_pages = item.previous.get("pages", {})
+        if (
+            item.previous.get("model") == model
+            and same_pdf_pages
+            and isinstance(previous_pages, dict)
+        ):
+            cached_pages = {
+                str(page): text
+                for page, text in previous_pages.items()
+                if isinstance(text, str)
+            }
+            if not cached_pages:
+                cached_pages = _load_prior_page_transcriptions(item.note_path)
+
+        uncached_pages = [
+            (page_number, image_path)
+            for page_number, image_path in enumerate(page_images, start=1)
+            if str(page_number) not in cached_pages
+        ]
+
+        transcription_deferred = False
+        if uncached_pages:
+            if transcriber is None:
+                transcriber = GeminiTranscriber(api_key, model)
+            batch_size = (
+                _gemini_pages_per_batch()
+                if isinstance(GeminiTranscriber, type)
+                and isinstance(transcriber, GeminiTranscriber)
+                else 1
+            )
+            for start in range(0, len(uncached_pages), batch_size):
+                chunk = uncached_pages[start : start + batch_size]
+                try:
+                    if len(chunk) > 1:
+                        batch_results = transcriber.transcribe_pages(
+                            chunk, item.title, source, item.has_native_typed_text
+                        )
+                    else:
+                        page_number, image_path = chunk[0]
+                        kwargs = (
+                            {"has_native_typed_text": True}
+                            if item.has_native_typed_text
+                            else {}
+                        )
+                        batch_results = {
+                            page_number: transcriber.transcribe_page(
+                                image_path, page_number, item.title, source, **kwargs
+                            )
+                        }
+                except Exception as error:
+                    state[cache_key] = {
+                        "input_hash": item.input_hash,
+                        "page_input_hash": item.page_input_hash,
+                        "note_hash": item.note_hash,
+                        "model": model,
+                        "complete": False,
+                        "pages": dict(cached_pages),
+                    }
+                    if not _is_transient_gemini_error(error):
+                        write_json_atomic(state_path, state)
+                        raise
+                    pending = _pending_sources(state)
+                    pending.add(source)
+                    deferred_sources.add(source)
+                    if getattr(error, "defer_remaining", False):
+                        pending.update(active_sources)
+                    _store_pending_sources(state, pending)
+                    write_json_atomic(state_path, state)
+                    page_label = (
+                        f"pages {chunk[0][0]}-{chunk[-1][0]}"
+                        if len(chunk) > 1
+                        else f"page {chunk[0][0]}"
+                    )
+                    print(
+                        f"Gemini is temporarily unavailable for "
+                        f"{source}/{item.source_relative.as_posix()} {page_label}; "
+                        "saved completed pages and will resume on a later run."
+                    )
+                    if getattr(error, "defer_remaining", False):
+                        return processed
+                    transcription_deferred = True
+                    break
+
+                for page_number, _image_path in chunk:
+                    cached_pages[str(page_number)] = batch_results[page_number]
+                state[cache_key] = {
+                    "input_hash": item.input_hash,
+                    "page_input_hash": item.page_input_hash,
+                    "note_hash": item.note_hash,
+                    "model": model,
+                    "complete": False,
+                    "pages": dict(cached_pages),
+                }
+                write_json_atomic(state_path, state)
+
+        if transcription_deferred:
+            continue
+
+        page_transcriptions = [
+            (page_number, cached_pages[str(page_number)])
+            for page_number in range(1, len(page_images) + 1)
+        ]
+        item.note_path.parent.mkdir(parents=True, exist_ok=True)
+        markdown = _build_markdown(
+            item.title,
+            source,
+            item.pdf_path,
+            item.note_path,
+            page_images,
+            page_transcriptions,
+            item.native_metadata,
+            item.native_body,
+            item.source_metadata,
+            item.pdf_hash,
+        )
+        temporary_note = item.note_path.with_name(f"{item.note_path.name}.tmp")
+        temporary_note.write_text(markdown, encoding="utf-8")
+        os.replace(temporary_note, item.note_path)
+        state[cache_key] = {
+            "input_hash": item.input_hash,
+            "page_input_hash": item.page_input_hash,
+            "note_hash": item.note_hash,
+            "model": model,
+            "pages": dict(cached_pages),
+        }
+        write_json_atomic(state_path, state)
+        processed += 1
+        print(
+            f"Transcribed {source}/{item.source_relative.as_posix()} "
+            f"({len(page_images)} page(s))."
+        )
+
+    pending = _pending_sources(state)
+    pending_changed = False
+    for source in active_sources:
+        if source in deferred_sources:
+            if source not in pending:
+                pending.add(source)
+                pending_changed = True
+        elif source in pending:
             pending.discard(source)
-        if source_was_pending or source_has_deferred_work:
-            _store_pending_sources(state, pending)
-            _write_json(state_path, state)
+            pending_changed = True
+    if pending_changed or (
+        not deferred_sources
+        and state.get(MARKDOWN_FORMAT_VERSION_KEY) != MARKDOWN_FORMAT_VERSION
+    ):
+        if not deferred_sources:
+            state[MARKDOWN_FORMAT_VERSION_KEY] = MARKDOWN_FORMAT_VERSION
+        _store_pending_sources(state, pending)
+        write_json_atomic(state_path, state)
 
     return processed
 

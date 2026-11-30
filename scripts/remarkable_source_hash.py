@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import json
-import os
 from pathlib import Path
+
+if __package__:
+    from .common import read_json_dict, write_json_atomic
+else:
+    from common import read_json_dict, write_json_atomic
 
 
 def source_fingerprint(source_dir: Path) -> str:
     """Return a stable content fingerprint for all regular files in a source tree."""
     digest = hashlib.sha256()
+    if not source_dir.is_dir():
+        return digest.hexdigest()
     for path in sorted(item for item in source_dir.rglob("*") if item.is_file()):
         relative = path.relative_to(source_dir).as_posix().encode("utf-8")
         digest.update(len(relative).to_bytes(8, "big"))
@@ -24,23 +29,13 @@ def source_fingerprint(source_dir: Path) -> str:
 
 def source_has_changed(source_dir: Path, state_path: Path) -> bool:
     """Compare the current source fingerprint with the last successfully saved one."""
-    fingerprint = source_fingerprint(source_dir)
-    try:
-        state = json.loads(state_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        state = {}
-    return not isinstance(state, dict) or state.get("sha256") != fingerprint
+    state = read_json_dict(state_path)
+    return state.get("sha256") != source_fingerprint(source_dir)
 
 
 def save_source_fingerprint(source_dir: Path, state_path: Path) -> None:
     """Atomically record the current source fingerprint after processing succeeds."""
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = state_path.with_name(state_path.name + ".tmp")
-    temporary.write_text(
-        json.dumps({"sha256": source_fingerprint(source_dir)}, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    os.replace(temporary, state_path)
+    write_json_atomic(state_path, {"sha256": source_fingerprint(source_dir)})
 
 
 def main() -> None:

@@ -5,11 +5,11 @@ from __future__ import annotations
 import json
 import os
 import re
-from pathlib import Path
-from pathlib import PurePosixPath
-from typing import Any
+from pathlib import Path, PurePosixPath
+from typing import Any, Mapping
 
 if __package__:
+    from .common import read_json_dict, safe_component, write_json_atomic
     from .integrations.google_drive import (
         DrivePdf,
         create_read_only_service as _create_drive_service,
@@ -17,6 +17,7 @@ if __package__:
         list_drive_pdfs,
     )
 else:
+    from common import read_json_dict, safe_component, write_json_atomic
     from integrations.google_drive import (
         DrivePdf,
         create_read_only_service as _create_drive_service,
@@ -32,7 +33,9 @@ def select_latest_pdfs(
     selected: dict[tuple[str, ...], DrivePdf] = {}
     for drive_file in files:
         parts = drive_file.relative_path
-        logical_parts = parts[device_folder_levels:] if len(parts) > device_folder_levels else parts
+        logical_parts = (
+            parts[device_folder_levels:] if len(parts) > device_folder_levels else parts
+        )
         if not logical_parts:
             logical_parts = (drive_file.name,)
         key = tuple(part.casefold() for part in logical_parts)
@@ -43,16 +46,6 @@ def select_latest_pdfs(
         ):
             selected[key] = drive_file
     return selected
-
-
-def safe_component(value: str) -> str:
-    """Make a Google Drive name safe as a Windows- and Linux-compatible path part."""
-    value = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", value).strip().rstrip(".")
-    if not value or value in {".", ".."}:
-        value = "untitled"
-    if re.fullmatch(r"(?i)(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?", value):
-        value = f"_{value}"
-    return value
 
 
 def _relative_output_path(logical_parts: tuple[str, ...]) -> Path:
@@ -105,11 +98,8 @@ def sync_google_drive_pdfs(
     manifest: dict[str, dict[str, str]] = {}
     used_paths: set[str] = set()
     index_path = output_dir / ".google-drive-sync.json"
-    try:
-        previous_index = json.loads(index_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        previous_index = {}
-    previous_files = previous_index.get("files", {}) if isinstance(previous_index, dict) else {}
+    previous_index = read_json_dict(index_path)
+    previous_files = previous_index.get("files", {})
     if not isinstance(previous_files, dict):
         previous_files = {}
 
@@ -152,48 +142,50 @@ def sync_google_drive_pdfs(
     _remove_stale_managed_files(output_dir, previous_files, manifest)
     if set(previous_files) != set(manifest):
         changed = True
-    manifest_content = json.dumps(
-        {"files": manifest}, indent=2, ensure_ascii=False
-    ) + "\n"
+    manifest_payload = {"files": manifest}
+    manifest_content = json.dumps(manifest_payload, indent=2, ensure_ascii=False) + "\n"
     try:
         existing_manifest = index_path.read_text(encoding="utf-8")
     except OSError:
         existing_manifest = None
     if existing_manifest != manifest_content:
-        temporary_index = index_path.with_name(index_path.name + ".tmp")
-        temporary_index.write_text(manifest_content, encoding="utf-8")
-        os.replace(temporary_index, index_path)
+        write_json_atomic(index_path, manifest_payload)
         changed = True
     if return_change_status:
         return len(latest), changed
     return len(latest)
 
 
-def main() -> None:
-    """Read source settings from the environment and sync the latest Drive PDFs."""
-    service_account_json = os.environ.get("GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON", "")
-    folder_id = os.environ.get("GOOGLE_DRIVE_FOLDER_ID", "")
+def sync_from_environment(
+    environment: Mapping[str, str], root_dir: Path | None = None
+) -> tuple[int, bool]:
+    """Validate environment settings and sync Google Drive PDFs in-process."""
+    service_account_json = environment.get("GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON", "")
+    folder_id = environment.get("GOOGLE_DRIVE_FOLDER_ID", "")
     if not service_account_json or not folder_id:
-        raise SystemExit(
+        raise ValueError(
             "Set GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON and GOOGLE_DRIVE_FOLDER_ID before syncing Google Drive PDFs."
         )
     if not re.fullmatch(r"[A-Za-z0-9_-]+", folder_id):
-        raise SystemExit(
+        raise ValueError(
             "GOOGLE_DRIVE_FOLDER_ID must be the folder ID from the Drive URL "
             "(the value after /folders/), not a path or full URL."
         )
     try:
         device_folder_levels = int(
-            os.environ.get("GOOGLE_DRIVE_DEVICE_FOLDER_LEVELS") or "1"
+            environment.get("GOOGLE_DRIVE_DEVICE_FOLDER_LEVELS") or "1"
         )
     except ValueError as exc:
-        raise SystemExit(
+        raise ValueError(
             "GOOGLE_DRIVE_DEVICE_FOLDER_LEVELS must be a non-negative integer"
         ) from exc
     if device_folder_levels < 0:
-        raise SystemExit(
+        raise ValueError(
             "GOOGLE_DRIVE_DEVICE_FOLDER_LEVELS must be a non-negative integer"
         )
+
+    output_subdir = Path(environment.get("GOOGLE_DRIVE_OUTPUT_DIR") or "GoogleDrive")
+    output_dir = (root_dir / output_subdir) if root_dir is not None else output_subdir
 
     service = _create_drive_service(service_account_json)
     from googleapiclient.errors import HttpError
@@ -202,13 +194,13 @@ def main() -> None:
         count, changed = sync_google_drive_pdfs(
             service,
             folder_id,
-            Path(os.environ.get("GOOGLE_DRIVE_OUTPUT_DIR") or "GoogleDrive"),
+            output_dir,
             device_folder_levels,
             return_change_status=True,
         )
     except HttpError as exc:
         if getattr(exc.resp, "status", None) == 404:
-            raise SystemExit(
+            raise RuntimeError(
                 "Google Drive could not find or access the configured source folder. "
                 "Check GOOGLE_DRIVE_FOLDER_ID (the value after /folders/) and share "
                 "the folder with the service account as Viewer, then update the "
@@ -216,6 +208,15 @@ def main() -> None:
             ) from exc
         raise
     print(f"Synced {count} latest Google Drive PDF(s).")
+    return count, changed
+
+
+def main() -> None:
+    """Read source settings from the environment and sync the latest Drive PDFs."""
+    try:
+        _count, changed = sync_from_environment(os.environ)
+    except (ValueError, RuntimeError) as exc:
+        raise SystemExit(str(exc)) from exc
     print(f"GOOGLE_DRIVE_SOURCE_CHANGED={str(changed).lower()}")
 
 

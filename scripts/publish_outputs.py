@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import contextmanager
 import os
 import re
 import shutil
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import Iterator
 
 if __package__:
     from .integrations.rclone import (
@@ -27,6 +29,7 @@ else:
 
 
 OUTPUT_DIRECTORIES = (Path("Raw"), Path("reMarkable"), Path("Markdown"))
+SMALL_FILE_COMPARE_BYTES = 65_536
 
 
 def _output_directories(google_drive_output_dir: Path) -> tuple[Path, ...]:
@@ -142,7 +145,7 @@ def _github_environment(token: str) -> dict[str, str]:
 def _clone_github_repository(
     repository: str, destination: Path, environment: dict[str, str]
 ) -> None:
-    """Clone the configured private archive repository into a temporary directory."""
+    """Clone the configured private archive repository into destination."""
     subprocess.run(
         [
             "git",
@@ -156,25 +159,92 @@ def _clone_github_repository(
     )
 
 
+@contextmanager
+def _github_working_tree(
+    repository: str, environment: dict[str, str]
+) -> Iterator[Path]:
+    """Reuse a runner-local Git checkout across pipeline stages when RUNNER_TEMP is set."""
+    runner_temp = os.environ.get("RUNNER_TEMP", "").strip()
+    if runner_temp:
+        slug = re.sub(r"[^A-Za-z0-9_.-]+", "__", repository)
+        cache_path = Path(runner_temp) / "writings-github-cache" / slug
+        if not (cache_path / ".git").exists():
+            if cache_path.exists():
+                shutil.rmtree(cache_path)
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            _clone_github_repository(repository, cache_path, environment)
+        yield cache_path
+        return
+
+    with tempfile.TemporaryDirectory(prefix="writings-github-") as temporary:
+        repository_path = Path(temporary) / "archive"
+        _clone_github_repository(repository, repository_path, environment)
+        yield repository_path
+
+
+def _files_match(source_file: Path, destination_file: Path) -> bool:
+    """Quickly test whether an existing destination file already matches source_file."""
+    try:
+        src_stat = source_file.stat()
+        dst_stat = destination_file.stat()
+    except OSError:
+        return False
+    if src_stat.st_size != dst_stat.st_size:
+        return False
+    if src_stat.st_mtime_ns != dst_stat.st_mtime_ns:
+        return False
+    if src_stat.st_size <= SMALL_FILE_COMPARE_BYTES:
+        try:
+            return source_file.read_bytes() == destination_file.read_bytes()
+        except OSError:
+            return False
+    return True
+
+
+def _sync_directory(source_dir: Path, destination_dir: Path) -> None:
+    """Incrementally mirror source_dir into destination_dir without rewriting unchanged files."""
+    if destination_dir.is_symlink() or (
+        destination_dir.exists() and not destination_dir.is_dir()
+    ):
+        raise RuntimeError(f"Managed output path is not a directory: {destination_dir}")
+    destination_dir.mkdir(parents=True, exist_ok=True)
+
+    source_entries = {entry.name: entry for entry in source_dir.iterdir()}
+    for existing in list(destination_dir.iterdir()):
+        src_match = source_entries.get(existing.name)
+        if src_match is None:
+            if existing.is_dir() and not existing.is_symlink():
+                shutil.rmtree(existing)
+            else:
+                existing.unlink()
+        elif existing.is_dir() and not existing.is_symlink() and not src_match.is_dir():
+            shutil.rmtree(existing)
+        elif (not existing.is_dir() or existing.is_symlink()) and src_match.is_dir():
+            existing.unlink()
+
+    for name, src_entry in sorted(source_entries.items()):
+        if src_entry.is_symlink():
+            continue
+        dst_entry = destination_dir / name
+        if src_entry.is_dir():
+            _sync_directory(src_entry, dst_entry)
+        elif src_entry.is_file() and not _files_match(src_entry, dst_entry):
+            shutil.copy2(src_entry, dst_entry)
+
+
 def _copy_archive_directories(
     source_root: Path,
     destination_root: Path,
     output_directories: tuple[Path, ...],
 ) -> int:
-    """Replace managed output folders in another archive tree with current contents."""
+    """Sync managed output folders from source_root into destination_root."""
     copied = 0
     for output_directory in output_directories:
         source_path = source_root / output_directory
         if not source_path.is_dir():
             continue
         destination_path = destination_root / output_directory
-        if destination_path.is_symlink() or (
-            destination_path.exists() and not destination_path.is_dir()
-        ):
-            raise RuntimeError(f"Managed output path is not a directory: {destination_path}")
-        if destination_path.is_dir():
-            shutil.rmtree(destination_path)
-        shutil.copytree(source_path, destination_path)
+        _sync_directory(source_path, destination_path)
         copied += 1
     return copied
 
@@ -186,11 +256,8 @@ def _publish_github_outputs(
     output_directories: tuple[Path, ...],
 ) -> int:
     """Commit the selected managed folders to the private GitHub archive."""
-    temporary_directory = tempfile.TemporaryDirectory(prefix="writings-github-")
-    repository_path = Path(temporary_directory.name) / "archive"
     environment = _github_environment(github_token.strip())
-    try:
-        _clone_github_repository(github_repository, repository_path, environment)
+    with _github_working_tree(github_repository, environment) as repository_path:
         github_copies = _copy_archive_directories(
             source_root, repository_path, output_directories
         )
@@ -271,8 +338,6 @@ def _publish_github_outputs(
         else:
             print(f"No changes to publish to GitHub ({github_repository}).")
         return github_copies
-    finally:
-        temporary_directory.cleanup()
 
 
 def restore_outputs(
@@ -298,11 +363,8 @@ def restore_outputs(
     copied = 0
     github_directories: set[Path] = set()
     if github_repository:
-        temporary_directory = tempfile.TemporaryDirectory(prefix="writings-github-")
-        repository_path = Path(temporary_directory.name) / "archive"
         environment = _github_environment(github_token.strip())
-        try:
-            _clone_github_repository(github_repository, repository_path, environment)
+        with _github_working_tree(github_repository, environment) as repository_path:
             github_directories = {
                 directory
                 for directory in output_directories
@@ -312,8 +374,6 @@ def restore_outputs(
                 repository_path, source_root, output_directories
             )
             print(f"Restored {copied} output folder(s) from GitHub ({github_repository}).")
-        finally:
-            temporary_directory.cleanup()
 
     if not destinations:
         return copied
