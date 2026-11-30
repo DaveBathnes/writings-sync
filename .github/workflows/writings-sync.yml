@@ -70,6 +70,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install --no-install-recommends -y rclone
 
       - name: Restore and sync configured sources
+        id: sync
         env:
           GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_DRIVE_SERVICE_ACCOUNT_JSON }}
           GOOGLE_DRIVE_FOLDER_ID: ${{ secrets.GOOGLE_DRIVE_FOLDER_ID }}
@@ -130,16 +131,17 @@ jobs:
           GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
           GEMINI_MIN_REQUEST_INTERVAL_SECONDS: ${{ vars.GEMINI_MIN_REQUEST_INTERVAL_SECONDS }}
           GEMINI_PAGES_PER_BATCH: ${{ vars.GEMINI_PAGES_PER_BATCH }}
+          GEMINI_MAX_RUNTIME_SECONDS: ${{ vars.GEMINI_MAX_RUNTIME_SECONDS }}
           OUTPUT_GITHUB_REPOSITORY: ${{ secrets.OUTPUT_GITHUB_REPOSITORY }}
           OUTPUT_GITHUB_TOKEN: ${{ secrets.OUTPUT_GITHUB_TOKEN }}
         run: python scripts/run_pipeline.py transcribe
 
       - name: Install rclone for changed cloud outputs
-        if: env.RCLONE_CONFIGURED == 'true' && env.GITHUB_OUTPUT_CONFIGURED == 'true' && github.event_name != 'workflow_dispatch' && (env.REMARKABLE_SOURCE_CHANGED == 'true' || env.GOOGLE_DRIVE_SOURCE_CHANGED == 'true')
+        if: always() && steps.sync.outcome == 'success' && env.RCLONE_CONFIGURED == 'true' && env.GITHUB_OUTPUT_CONFIGURED == 'true' && github.event_name != 'workflow_dispatch' && (env.REMARKABLE_SOURCE_CHANGED == 'true' || env.GOOGLE_DRIVE_SOURCE_CHANGED == 'true')
         run: sudo apt-get update && sudo apt-get install --no-install-recommends -y rclone
 
       - name: Publish updated outputs
-        if: env.REMARKABLE_SOURCE_CHANGED == 'true' || env.GOOGLE_DRIVE_SOURCE_CHANGED == 'true' || github.event_name == 'workflow_dispatch'
+        if: always() && steps.sync.outcome == 'success' && (env.REMARKABLE_SOURCE_CHANGED == 'true' || env.GOOGLE_DRIVE_SOURCE_CHANGED == 'true' || github.event_name == 'workflow_dispatch')
         env:
           RCLONE_CONFIG_CONTENT: ${{ secrets.RCLONE_CONFIG_CONTENT }}
           OUTPUT_GOOGLE_DRIVE_REMOTE: ${{ secrets.OUTPUT_GOOGLE_DRIVE_REMOTE }}

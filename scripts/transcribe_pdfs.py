@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping
@@ -60,6 +61,19 @@ GEMINI_MODEL_TIERS: tuple[str, ...] = (
     "gemini-4-neon",
 )
 DEFAULT_GEMINI_MODEL = GEMINI_MODEL_TIERS[0]
+DEFAULT_GEMINI_MAX_RUNTIME_SECONDS = 900.0
+
+
+def _gemini_max_runtime_seconds() -> float:
+    """Return the configured Gemini transcription time budget in seconds (0 disables)."""
+    raw = os.environ.get("GEMINI_MAX_RUNTIME_SECONDS", "").strip()
+    if not raw:
+        return DEFAULT_GEMINI_MAX_RUNTIME_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_GEMINI_MAX_RUNTIME_SECONDS
+    return max(0.0, value)
 
 
 def model_fallback_chain(primary_model: str) -> list[str]:
@@ -780,6 +794,23 @@ def _error_status_code(error: Exception) -> int | None:
     return None
 
 
+def _save_deferred_progress(
+    state: dict[str, Any],
+    state_path: Path,
+    active_sources: list[str],
+    deferred_sources: set[str],
+    source: str | None = None,
+) -> None:
+    """Persist pending-source markers so deferred work resumes on the next run."""
+    pending = _pending_sources(state)
+    if source:
+        pending.add(source)
+        deferred_sources.add(source)
+    pending.update(active_sources)
+    _store_pending_sources(state, pending)
+    write_json_atomic(state_path, state)
+
+
 def _transcribe_pending_pdf(
     item: _PendingPdf,
     page_images: list[Path],
@@ -793,6 +824,7 @@ def _transcribe_pending_pdf(
     state_path: Path,
     active_sources: list[str],
     deferred_sources: set[str],
+    deadline: float | None = None,
 ) -> tuple[str, str]:
     """Transcribe uncached pages across fallback model tiers.
 
@@ -849,6 +881,20 @@ def _transcribe_pending_pdf(
 
         model_failed = False
         for start in range(0, len(uncached_pages), batch_size):
+            if deadline is not None and time.monotonic() >= deadline:
+                if model_pages and (active_model == target_model or not item.previous):
+                    state[cache_key] = _partial_cache_entry(
+                        item, active_model, model_pages, complete=False
+                    )
+                _save_deferred_progress(
+                    state, state_path, active_sources, deferred_sources, item.source
+                )
+                tag = obscure_name(cache_key)
+                print(
+                    f"Reached Gemini time budget during {item.source} [{tag}]; "
+                    "saved completed pages and deferring remaining documents to the next run."
+                )
+                return active_model, "abort"
             chunk = uncached_pages[start : start + batch_size]
             try:
                 prev_text = model_pages.get(str(chunk[0][0] - 1), "")
@@ -1034,6 +1080,8 @@ def transcribe_pdf_sources(
     per_source_queues: list[list[_PendingPdf]] = []
     deferred_sources: set[str] = set()
     active_sources: list[str] = []
+    max_runtime = _gemini_max_runtime_seconds()
+    deadline = time.monotonic() + max_runtime if max_runtime > 0 else None
 
     for source, source_dir in sources:
         if not source_dir.is_dir():
@@ -1054,6 +1102,15 @@ def transcribe_pdf_sources(
         )
 
     for item in _interleave_pending_pdfs(per_source_queues):
+        if deadline is not None and time.monotonic() >= deadline:
+            _save_deferred_progress(
+                state, state_path, active_sources, deferred_sources, item.source
+            )
+            print(
+                f"Reached Gemini time budget ({max_runtime:g}s); saved {processed} "
+                "completed note(s) and deferring remaining documents to the next run."
+            )
+            return processed
         same_pdf_pages = (
             item.previous.get("page_input_hash") == item.page_input_hash
             or (
@@ -1092,6 +1149,7 @@ def transcribe_pdf_sources(
             state_path,
             active_sources,
             deferred_sources,
+            deadline=deadline,
         )
         if status == "abort":
             return processed

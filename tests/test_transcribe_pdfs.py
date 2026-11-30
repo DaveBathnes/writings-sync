@@ -1519,6 +1519,46 @@ class TranscriptionFormattingTests(unittest.TestCase):
             self.assertIn("title: Shopping List", fallback)
             self.assertIn("# Shopping List\n\n## Groceries\n\n- Milk", fallback)
 
+    def test_time_budget_saves_completed_notes_and_defers_remaining_work(self):
+        """Stop cleanly at the Gemini time budget so completed notes are published."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            google_drive = root / "GoogleDrive"
+            google_drive.mkdir()
+            (google_drive / "First.pdf").write_bytes(b"first")
+            (google_drive / "Second.pdf").write_bytes(b"second")
+            output = root / "Markdown"
+
+            transcriber = Mock()
+            transcriber.transcribe_page.return_value = "First note transcribed."
+            with (
+                patch.dict(os.environ, {"GEMINI_MAX_RUNTIME_SECONDS": "10"}),
+                patch(
+                    "scripts.transcribe_pdfs.time.monotonic",
+                    side_effect=[0.0, 1.0, 2.0, 11.0],
+                ),
+                patch(
+                    "scripts.transcribe_pdfs._render_pdf_pages",
+                    return_value=[root / "p1.jpg"],
+                ),
+                patch("scripts.transcribe_pdfs.GeminiTranscriber", return_value=transcriber),
+            ):
+                processed = transcribe_pdf_sources(
+                    google_drive,
+                    root / "reMarkable",
+                    None,
+                    output,
+                    "api-key",
+                    "test-model",
+                    include_remarkable=False,
+                )
+
+            self.assertEqual(processed, 1)
+            self.assertTrue((output / "Google Drive" / "First.md").is_file())
+            self.assertFalse((output / "Google Drive" / "Second.md").exists())
+            state = json.loads((output / ".transcription-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["_pending_sources"], ["Google Drive"])
+
 
 if __name__ == "__main__":
     unittest.main()

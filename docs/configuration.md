@@ -30,6 +30,7 @@ Set optional non-secret tuning values under **Settings → Secrets and variables
 | `REMARKABLE_DEVICE_MAP` | *(unset)* | JSON object mapping specific document UUIDs to device profiles, e.g. `{"<uuid>": "Paper Pro Move"}`. |
 | `GEMINI_MIN_REQUEST_INTERVAL_SECONDS` | `12` | Minimum delay in seconds between consecutive Gemini API requests (including retries). |
 | `GEMINI_PAGES_PER_BATCH` | `5` | Maximum number of PDF pages sent per Gemini API request (falls back to single-page on delimiter mismatch). |
+| `GEMINI_MAX_RUNTIME_SECONDS` | `900` | Soft time budget in seconds for the Gemini step (default 15 minutes) so completed work is saved and published well before the 25-minute job timeout. |
 
 ## reMarkable Device Profiles
 
