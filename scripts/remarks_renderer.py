@@ -128,7 +128,8 @@ def render_document(input_dir: Path, output_dir: Path, device: str, run_remarks_
             encoding="utf-8",
         )
         if typed_text["typed_only"]:
-            print(f"Using native Markdown for typed-only notebook {typed_text['title']}.")
+            doc_tag = str(typed_text["document_id"])[:8]
+            print(f"Using native Markdown for typed-only notebook [{doc_tag}].")
             return
 
     profile = DEVICE_CODE_MAP[device]
@@ -162,7 +163,7 @@ def main() -> None:
 
     from remarks import run_remarks
 
-    logging.basicConfig(format="%(message)s", level="INFO")
+    logging.basicConfig(format="%(message)s", level="WARNING")
 
     if args.batch is not None:
         jobs = json.loads(args.batch.read_text(encoding="utf-8"))

@@ -1363,6 +1363,43 @@ class TranscriptionFormattingTests(unittest.TestCase):
             self.assertIn("created: '2023-11-14T22:13:20Z'", note)
             self.assertIn("source_modified: '2023-11-14T23:13:20Z'", note)
 
+    def test_transcription_logs_obscure_personal_note_names(self):
+        """Ensure note filenames and folder paths are not printed to public CI logs."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            google_drive = root / "GoogleDrive" / "PrivateFolder"
+            google_drive.mkdir(parents=True)
+            (google_drive / "Sensitive Diary.pdf").write_bytes(b"pdf")
+            output = root / "Markdown"
+            log_output = StringIO()
+
+            with (
+                patch(
+                    "scripts.transcribe_pdfs._render_pdf_pages",
+                    return_value=[root / "p1.jpg"],
+                ),
+                patch("scripts.transcribe_pdfs.GeminiTranscriber") as transcriber,
+                redirect_stdout(log_output),
+            ):
+                transcriber.return_value.transcribe_page.return_value = "Content."
+                transcribe_pdf_sources(
+                    root / "GoogleDrive",
+                    root / "reMarkable",
+                    None,
+                    output,
+                    "api-key",
+                    "test-model",
+                    include_remarkable=False,
+                )
+
+            logs = log_output.getvalue()
+            self.assertIn("Transcribed Google Drive [", logs)
+            self.assertNotIn("Sensitive Diary", logs)
+            self.assertNotIn("PrivateFolder", logs)
+            private_log = (output / ".sync.log").read_text(encoding="utf-8")
+            self.assertIn("Google Drive/PrivateFolder/Sensitive Diary.pdf", private_log)
+            self.assertIn("Transcribed", private_log)
+
     def test_explicit_h1_header_overrides_filename_while_missing_header_uses_filename(self):
         """Use an explicit leading H1 as the document title, falling back to filename."""
         with tempfile.TemporaryDirectory() as temporary:

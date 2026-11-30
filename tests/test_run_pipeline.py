@@ -612,8 +612,10 @@ class PipelineConfigurationTests(unittest.TestCase):
                     encoding="utf-8"
                 )
             )
+            sync_log = (root / "Markdown" / ".sync.log").read_text(encoding="utf-8")
 
         self.assertEqual(state["_pending_sources"], ["Google Drive"])
+        self.assertIn("Sync started:", sync_log)
         write_environment.assert_called_once_with(
             {
                 "REMARKABLE_SOURCE_CHANGED": False,

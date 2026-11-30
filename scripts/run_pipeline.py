@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Mapping
 
 if __package__:
-    from .common import read_json_dict, write_json_atomic
+    from .common import read_json_dict, write_json_atomic, write_private_log
     from .integrations import remarkable as remarkable_integration
     from .publish_outputs import publish_outputs, restore_outputs
     from .remarkable_source_hash import save_source_fingerprint
@@ -26,7 +26,7 @@ if __package__:
     )
 else:
     import integrations.remarkable as remarkable_integration
-    from common import read_json_dict, write_json_atomic
+    from common import read_json_dict, write_json_atomic, write_private_log
     from publish_outputs import publish_outputs, restore_outputs
     from remarkable_source_hash import save_source_fingerprint
     from sync_google_drive import sync_from_environment as sync_google_drive_from_env
@@ -387,6 +387,13 @@ def sync_sources() -> None:
     )
     print(f"reMarkable source changed: {str(remarkable_changed).lower()}")
     print(f"Google Drive source changed: {str(google_drive_changed).lower()}")
+    if remarkable_changed or google_drive_changed:
+        write_private_log(
+            REPOSITORY_ROOT / "Markdown" / ".sync.log",
+            f"Sync started: reMarkable_changed={remarkable_changed}, "
+            f"render_required={remarkable_render_required}, "
+            f"google_drive_changed={google_drive_changed}",
+        )
     _write_github_environment(
         {
             "REMARKABLE_SOURCE_CHANGED": remarkable_changed,

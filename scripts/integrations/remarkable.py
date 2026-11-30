@@ -184,6 +184,8 @@ def sync_source(
             "/",
         ],
         env=process_environment,
+        capture_output=True,
+        text=True,
     )
     changed = source_has_changed(
         destination,

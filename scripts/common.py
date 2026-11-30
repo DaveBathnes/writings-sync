@@ -73,3 +73,37 @@ def format_epoch_ms(value: object) -> str | None:
     return datetime.fromtimestamp(millis / 1000, tz=timezone.utc).strftime(
         "%Y-%m-%dT%H:%M:%SZ"
     )
+
+
+def obscure_name(value: str) -> str:
+    """Return a short deterministic opaque tag so logs do not leak note names."""
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:8]
+
+
+def write_private_log(log_path: Path, message: str) -> None:
+    """Start a fresh private log file for the current run."""
+    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    entry = f"{timestamp} {message.strip()}"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = log_path.with_name(f"{log_path.name}.tmp")
+    temporary.write_text(entry + "\n", encoding="utf-8")
+    os.replace(temporary, log_path)
+
+
+def append_private_log(log_path: Path, message: str) -> None:
+    """Append a UTC-timestamped line to the current run's private log file."""
+    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    entry = f"{timestamp} {message.strip()}"
+    try:
+        existing = (
+            log_path.read_text(encoding="utf-8").splitlines()
+            if log_path.is_file()
+            else []
+        )
+    except OSError:
+        existing = []
+    lines = [*existing, entry]
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = log_path.with_name(f"{log_path.name}.tmp")
+    temporary.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.replace(temporary, log_path)

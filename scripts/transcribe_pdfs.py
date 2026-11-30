@@ -15,7 +15,9 @@ from typing import Any, Mapping
 
 if __package__:
     from .common import (
+        append_private_log,
         format_epoch_ms,
+        obscure_name,
         read_json_dict,
         safe_component,
         safe_relative_path,
@@ -31,7 +33,9 @@ if __package__:
     from .publish_remarkable_pdfs import format_typed_pages
 else:
     from common import (
+        append_private_log,
         format_epoch_ms,
+        obscure_name,
         read_json_dict,
         safe_component,
         safe_relative_path,
@@ -834,9 +838,14 @@ def _transcribe_pending_pdf(
                 if len(chunk) > 1
                 else f"page {chunk[0][0]}"
             )
+            tag = obscure_name(cache_key)
+            append_private_log(
+                state_path.parent / ".sync.log",
+                f"[{tag}] Gemini unavailable for {cache_key} {page_label}: {error}",
+            )
             print(
                 f"Gemini is temporarily unavailable for "
-                f"{item.source}/{item.source_relative.as_posix()} {page_label}; "
+                f"{item.source} [{tag}] {page_label}; "
                 "saved completed pages and will resume on a later run."
             )
             return transcriber, (
@@ -885,8 +894,13 @@ def _write_completed_note(
     cache_key = f"{item.source}/{item.source_relative.as_posix()}"
     state[cache_key] = _partial_cache_entry(item, model, cached_pages, complete=True)
     write_json_atomic(state_path, state)
+    tag = obscure_name(cache_key)
+    append_private_log(
+        state_path.parent / ".sync.log",
+        f"[{tag}] Transcribed {cache_key} ({len(page_images)} page(s))",
+    )
     print(
-        f"Transcribed {item.source}/{item.source_relative.as_posix()} "
+        f"Transcribed {item.source} [{tag}] "
         f"({len(page_images)} page(s))."
     )
 
