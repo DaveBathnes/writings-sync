@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import hashlib
 from itertools import zip_longest
 import json
@@ -54,6 +55,7 @@ else:
 
 PENDING_SOURCES_KEY = "_pending_sources"
 MARKDOWN_FORMAT_VERSION_KEY = "_markdown_format_version"
+DAILY_REQUESTS_KEY = "_daily_requests"
 MARKDOWN_FORMAT_VERSION = 3
 GEMINI_MODEL_TIERS: tuple[str, ...] = (
     "gemini-4-carbon",
@@ -62,7 +64,8 @@ GEMINI_MODEL_TIERS: tuple[str, ...] = (
 )
 DEFAULT_GEMINI_MODEL = GEMINI_MODEL_TIERS[0]
 DEFAULT_GEMINI_MAX_RUNTIME_SECONDS = 300.0
-DEFAULT_GEMINI_MAX_REQUESTS_PER_RUN = 25
+DEFAULT_GEMINI_MAX_REQUESTS_PER_RUN = 20
+DEFAULT_GEMINI_MAX_REQUESTS_PER_DAY = 50
 DEFAULT_GEMINI_CHECKPOINT_NOTES = 5
 
 
@@ -102,6 +105,34 @@ def _gemini_max_requests_per_run() -> int:
     return _env_nonnegative_int(
         "GEMINI_MAX_REQUESTS_PER_RUN", DEFAULT_GEMINI_MAX_REQUESTS_PER_RUN
     )
+
+
+def _gemini_max_requests_per_day() -> int:
+    """Return the configured Gemini API request budget per UTC day (0 disables)."""
+    return _env_nonnegative_int(
+        "GEMINI_MAX_REQUESTS_PER_DAY", DEFAULT_GEMINI_MAX_REQUESTS_PER_DAY
+    )
+
+
+def _today_utc() -> str:
+    """Return today's UTC date string (YYYY-MM-DD)."""
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def _load_daily_requests(state: Mapping[str, Any], today: str) -> int:
+    """Return today's recorded Gemini request count from transcription state."""
+    entry = state.get(DAILY_REQUESTS_KEY)
+    if not isinstance(entry, Mapping) or entry.get("date") != today:
+        return 0
+    try:
+        return max(0, int(entry.get("count", 0)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _record_daily_requests(state: dict[str, Any], today: str, count: int) -> None:
+    """Persist today's Gemini request count in transcription state."""
+    state[DAILY_REQUESTS_KEY] = {"date": today, "count": max(0, count)}
 
 
 def _gemini_checkpoint_notes() -> int:
@@ -850,8 +881,17 @@ def _budget_reason(
     deadline: float | None,
     max_requests: int,
     request_count: list[int],
+    max_daily_requests: int = 0,
+    daily_used: list[int] | None = None,
+    today: str = "",
 ) -> str | None:
-    """Return the exceeded budget label, or None if within both budgets."""
+    """Return the exceeded budget label, or None if within all budgets."""
+    if (
+        max_daily_requests > 0
+        and daily_used is not None
+        and daily_used[0] >= max_daily_requests
+    ):
+        return f"daily request budget ({max_daily_requests} request(s) on {today})"
     if max_requests > 0 and request_count[0] >= max_requests:
         return f"request budget ({max_requests} request(s))"
     if deadline is not None and time.monotonic() >= deadline:
@@ -875,6 +915,9 @@ def _transcribe_pending_pdf(
     deadline: float | None = None,
     max_requests: int = 0,
     request_count: list[int] | None = None,
+    max_daily_requests: int = 0,
+    daily_used: list[int] | None = None,
+    today: str = "",
 ) -> tuple[str, str]:
     """Transcribe uncached pages across fallback model tiers.
 
@@ -931,8 +974,16 @@ def _transcribe_pending_pdf(
 
         model_failed = False
         counter = request_count if request_count is not None else [0]
+        daily_counter = daily_used if daily_used is not None else [0]
         for start in range(0, len(uncached_pages), batch_size):
-            reason = _budget_reason(deadline, max_requests, counter)
+            reason = _budget_reason(
+                deadline,
+                max_requests,
+                counter,
+                max_daily_requests=max_daily_requests,
+                daily_used=daily_counter,
+                today=today,
+            )
             if reason:
                 if model_pages and (active_model == target_model or not item.previous):
                     state[cache_key] = _partial_cache_entry(
@@ -948,7 +999,12 @@ def _transcribe_pending_pdf(
                 )
                 return active_model, "abort"
             chunk = uncached_pages[start : start + batch_size]
-            counter[0] += 1
+            before_calls = (
+                getattr(transcriber, "request_count", 0)
+                if isinstance(GeminiTranscriber, type)
+                and isinstance(transcriber, GeminiTranscriber)
+                else 0
+            )
             try:
                 prev_text = model_pages.get(str(chunk[0][0] - 1), "")
                 prev_lines = [line for line in prev_text.splitlines() if line.strip()]
@@ -978,6 +1034,16 @@ def _transcribe_pending_pdf(
                         )
                     }
             except Exception as error:
+                used_calls = (
+                    max(1, getattr(transcriber, "request_count", 0) - before_calls)
+                    if isinstance(GeminiTranscriber, type)
+                    and isinstance(transcriber, GeminiTranscriber)
+                    else 1
+                )
+                counter[0] += used_calls
+                daily_counter[0] += used_calls
+                if today:
+                    _record_daily_requests(state, today, daily_counter[0])
                 is_model_unavailable = _is_transient_gemini_error(error) or (
                     _error_status_code(error) == 404
                 )
@@ -1031,6 +1097,16 @@ def _transcribe_pending_pdf(
                     "abort" if getattr(error, "defer_remaining", False) else "deferred"
                 )
 
+            used_calls = (
+                max(1, getattr(transcriber, "request_count", 0) - before_calls)
+                if isinstance(GeminiTranscriber, type)
+                and isinstance(transcriber, GeminiTranscriber)
+                else 1
+            )
+            counter[0] += used_calls
+            daily_counter[0] += used_calls
+            if today:
+                _record_daily_requests(state, today, daily_counter[0])
             for page_number, _image_path in chunk:
                 model_pages[str(page_number)] = batch_results[page_number]
             if active_model == target_model:
@@ -1138,6 +1214,9 @@ def transcribe_pdf_sources(
     deadline = time.monotonic() + max_runtime if max_runtime > 0 else None
     max_requests = _gemini_max_requests_per_run()
     request_count = [0]
+    today = _today_utc()
+    max_daily_requests = _gemini_max_requests_per_day()
+    daily_used = [_load_daily_requests(state, today)]
     checkpoint_every = _gemini_checkpoint_notes()
 
     for source, source_dir in sources:
@@ -1159,7 +1238,14 @@ def transcribe_pdf_sources(
         )
 
     for item in _interleave_pending_pdfs(per_source_queues):
-        reason = _budget_reason(deadline, max_requests, request_count)
+        reason = _budget_reason(
+            deadline,
+            max_requests,
+            request_count,
+            max_daily_requests=max_daily_requests,
+            daily_used=daily_used,
+            today=today,
+        )
         if reason:
             _save_deferred_progress(
                 state, state_path, active_sources, deferred_sources, item.source
@@ -1210,6 +1296,9 @@ def transcribe_pdf_sources(
             deadline=deadline,
             max_requests=max_requests,
             request_count=request_count,
+            max_daily_requests=max_daily_requests,
+            daily_used=daily_used,
+            today=today,
         )
         if status == "abort":
             return processed

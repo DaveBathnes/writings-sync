@@ -1602,6 +1602,58 @@ class TranscriptionFormattingTests(unittest.TestCase):
             state = json.loads((output / ".transcription-state.json").read_text(encoding="utf-8"))
             self.assertEqual(state["_pending_sources"], ["Google Drive"])
 
+    def test_daily_request_budget_stops_across_scheduled_runs(self):
+        """Enforce a daily UTC request cap across separate runs via persisted state."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            google_drive = root / "GoogleDrive"
+            google_drive.mkdir()
+            for name in ("A.pdf", "B.pdf", "C.pdf"):
+                (google_drive / name).write_bytes(name.encode("utf-8"))
+            output = root / "Markdown"
+
+            transcriber = Mock()
+            transcriber.transcribe_page.side_effect = ["Note A", "Note B", "Note C"]
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "GEMINI_MAX_REQUESTS_PER_RUN": "20",
+                        "GEMINI_MAX_REQUESTS_PER_DAY": "2",
+                    },
+                ),
+                patch(
+                    "scripts.transcribe_pdfs._render_pdf_pages",
+                    return_value=[root / "p1.jpg"],
+                ),
+                patch("scripts.transcribe_pdfs.GeminiTranscriber", return_value=transcriber),
+            ):
+                first_run = transcribe_pdf_sources(
+                    google_drive,
+                    root / "reMarkable",
+                    None,
+                    output,
+                    "api-key",
+                    "test-model",
+                    include_remarkable=False,
+                )
+                second_run = transcribe_pdf_sources(
+                    google_drive,
+                    root / "reMarkable",
+                    None,
+                    output,
+                    "api-key",
+                    "test-model",
+                    include_remarkable=False,
+                )
+
+            self.assertEqual(first_run, 2)
+            self.assertEqual(second_run, 0)
+            self.assertEqual(transcriber.transcribe_page.call_count, 2)
+            state = json.loads((output / ".transcription-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["_daily_requests"]["count"], 2)
+            self.assertEqual(state["_pending_sources"], ["Google Drive"])
+
 
 if __name__ == "__main__":
     unittest.main()

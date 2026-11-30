@@ -337,6 +337,7 @@ class GeminiTranscriber:
             ),
         )
         self.model = model
+        self.request_count = 0
         self.request_interval_seconds = _gemini_request_interval_seconds()
         self._last_request_started_at: float | None = None
         print(
@@ -366,6 +367,7 @@ class GeminiTranscriber:
         """Send one Gemini request with pacing and bounded transient-error retries."""
         for attempt in range(GEMINI_MAX_ATTEMPTS):
             self._wait_for_request_slot()
+            self.request_count = getattr(self, "request_count", 0) + 1
             try:
                 response = self.client.models.generate_content(
                     model=self.model,
