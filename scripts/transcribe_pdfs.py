@@ -12,7 +12,7 @@ import shutil
 import time
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 if __package__:
     from .common import (
@@ -61,19 +61,54 @@ GEMINI_MODEL_TIERS: tuple[str, ...] = (
     "gemini-4-neon",
 )
 DEFAULT_GEMINI_MODEL = GEMINI_MODEL_TIERS[0]
-DEFAULT_GEMINI_MAX_RUNTIME_SECONDS = 900.0
+DEFAULT_GEMINI_MAX_RUNTIME_SECONDS = 300.0
+DEFAULT_GEMINI_MAX_REQUESTS_PER_RUN = 25
+DEFAULT_GEMINI_CHECKPOINT_NOTES = 5
+
+
+def _env_nonnegative_float(name: str, default: float) -> float:
+    """Return a non-negative float env var, falling back to default."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return max(0.0, value)
+
+
+def _env_nonnegative_int(name: str, default: int) -> int:
+    """Return a non-negative integer env var, falling back to default."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return max(0, value)
 
 
 def _gemini_max_runtime_seconds() -> float:
     """Return the configured Gemini transcription time budget in seconds (0 disables)."""
-    raw = os.environ.get("GEMINI_MAX_RUNTIME_SECONDS", "").strip()
-    if not raw:
-        return DEFAULT_GEMINI_MAX_RUNTIME_SECONDS
-    try:
-        value = float(raw)
-    except ValueError:
-        return DEFAULT_GEMINI_MAX_RUNTIME_SECONDS
-    return max(0.0, value)
+    return _env_nonnegative_float(
+        "GEMINI_MAX_RUNTIME_SECONDS", DEFAULT_GEMINI_MAX_RUNTIME_SECONDS
+    )
+
+
+def _gemini_max_requests_per_run() -> int:
+    """Return the configured Gemini API request budget per run (0 disables)."""
+    return _env_nonnegative_int(
+        "GEMINI_MAX_REQUESTS_PER_RUN", DEFAULT_GEMINI_MAX_REQUESTS_PER_RUN
+    )
+
+
+def _gemini_checkpoint_notes() -> int:
+    """Return how many completed notes trigger a mid-run checkpoint (0 disables)."""
+    return _env_nonnegative_int(
+        "GEMINI_CHECKPOINT_NOTES", DEFAULT_GEMINI_CHECKPOINT_NOTES
+    )
 
 
 def model_fallback_chain(primary_model: str) -> list[str]:
@@ -811,6 +846,19 @@ def _save_deferred_progress(
     write_json_atomic(state_path, state)
 
 
+def _budget_reason(
+    deadline: float | None,
+    max_requests: int,
+    request_count: list[int],
+) -> str | None:
+    """Return the exceeded budget label, or None if within both budgets."""
+    if max_requests > 0 and request_count[0] >= max_requests:
+        return f"request budget ({max_requests} request(s))"
+    if deadline is not None and time.monotonic() >= deadline:
+        return "time budget"
+    return None
+
+
 def _transcribe_pending_pdf(
     item: _PendingPdf,
     page_images: list[Path],
@@ -825,6 +873,8 @@ def _transcribe_pending_pdf(
     active_sources: list[str],
     deferred_sources: set[str],
     deadline: float | None = None,
+    max_requests: int = 0,
+    request_count: list[int] | None = None,
 ) -> tuple[str, str]:
     """Transcribe uncached pages across fallback model tiers.
 
@@ -880,8 +930,10 @@ def _transcribe_pending_pdf(
         )
 
         model_failed = False
+        counter = request_count if request_count is not None else [0]
         for start in range(0, len(uncached_pages), batch_size):
-            if deadline is not None and time.monotonic() >= deadline:
+            reason = _budget_reason(deadline, max_requests, counter)
+            if reason:
                 if model_pages and (active_model == target_model or not item.previous):
                     state[cache_key] = _partial_cache_entry(
                         item, active_model, model_pages, complete=False
@@ -891,11 +943,12 @@ def _transcribe_pending_pdf(
                 )
                 tag = obscure_name(cache_key)
                 print(
-                    f"Reached Gemini time budget during {item.source} [{tag}]; "
+                    f"Reached Gemini {reason} during {item.source} [{tag}]; "
                     "saved completed pages and deferring remaining documents to the next run."
                 )
                 return active_model, "abort"
             chunk = uncached_pages[start : start + batch_size]
+            counter[0] += 1
             try:
                 prev_text = model_pages.get(str(chunk[0][0] - 1), "")
                 prev_lines = [line for line in prev_text.splitlines() if line.strip()]
@@ -1058,6 +1111,7 @@ def transcribe_pdf_sources(
     include_remarkable: bool = True,
     include_google_drive: bool = True,
     fallback_models: tuple[str, ...] | list[str] | None = None,
+    checkpoint_callback: Callable[[], None] | None = None,
 ) -> int:
     """Transcribe changed PDFs from both sources and return the number of notes updated."""
     transcribers: dict[str, GeminiTranscriber] = {}
@@ -1082,6 +1136,9 @@ def transcribe_pdf_sources(
     active_sources: list[str] = []
     max_runtime = _gemini_max_runtime_seconds()
     deadline = time.monotonic() + max_runtime if max_runtime > 0 else None
+    max_requests = _gemini_max_requests_per_run()
+    request_count = [0]
+    checkpoint_every = _gemini_checkpoint_notes()
 
     for source, source_dir in sources:
         if not source_dir.is_dir():
@@ -1102,12 +1159,13 @@ def transcribe_pdf_sources(
         )
 
     for item in _interleave_pending_pdfs(per_source_queues):
-        if deadline is not None and time.monotonic() >= deadline:
+        reason = _budget_reason(deadline, max_requests, request_count)
+        if reason:
             _save_deferred_progress(
                 state, state_path, active_sources, deferred_sources, item.source
             )
             print(
-                f"Reached Gemini time budget ({max_runtime:g}s); saved {processed} "
+                f"Reached Gemini {reason}; saved {processed} "
                 "completed note(s) and deferring remaining documents to the next run."
             )
             return processed
@@ -1150,6 +1208,8 @@ def transcribe_pdf_sources(
             active_sources,
             deferred_sources,
             deadline=deadline,
+            max_requests=max_requests,
+            request_count=request_count,
         )
         if status == "abort":
             return processed
@@ -1162,6 +1222,12 @@ def transcribe_pdf_sources(
         if used_model != model:
             deferred_sources.add(item.source)
         processed += 1
+        if (
+            checkpoint_callback is not None
+            and checkpoint_every > 0
+            and processed % checkpoint_every == 0
+        ):
+            checkpoint_callback()
 
     pending = _pending_sources(state)
     pending_changed = False

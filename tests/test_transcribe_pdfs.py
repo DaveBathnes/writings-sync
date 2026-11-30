@@ -1559,6 +1559,49 @@ class TranscriptionFormattingTests(unittest.TestCase):
             state = json.loads((output / ".transcription-state.json").read_text(encoding="utf-8"))
             self.assertEqual(state["_pending_sources"], ["Google Drive"])
 
+    def test_request_budget_and_checkpoint_callback_cap_spend_and_save_progress(self):
+        """Cap API requests per run and invoke mid-run checkpoints every N notes."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            google_drive = root / "GoogleDrive"
+            google_drive.mkdir()
+            for name in ("A.pdf", "B.pdf", "C.pdf"):
+                (google_drive / name).write_bytes(name.encode("utf-8"))
+            output = root / "Markdown"
+
+            transcriber = Mock()
+            transcriber.transcribe_page.side_effect = ["Note A", "Note B", "Note C"]
+            checkpoints: list[int] = []
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "GEMINI_MAX_REQUESTS_PER_RUN": "2",
+                        "GEMINI_CHECKPOINT_NOTES": "1",
+                    },
+                ),
+                patch(
+                    "scripts.transcribe_pdfs._render_pdf_pages",
+                    return_value=[root / "p1.jpg"],
+                ),
+                patch("scripts.transcribe_pdfs.GeminiTranscriber", return_value=transcriber),
+            ):
+                processed = transcribe_pdf_sources(
+                    google_drive,
+                    root / "reMarkable",
+                    None,
+                    output,
+                    "api-key",
+                    "test-model",
+                    include_remarkable=False,
+                    checkpoint_callback=lambda: checkpoints.append(1),
+                )
+
+            self.assertEqual(processed, 2)
+            self.assertEqual(len(checkpoints), 2)
+            state = json.loads((output / ".transcription-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["_pending_sources"], ["Google Drive"])
+
 
 if __name__ == "__main__":
     unittest.main()

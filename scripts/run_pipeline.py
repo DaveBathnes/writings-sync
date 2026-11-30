@@ -483,6 +483,11 @@ def _transcribe_sources(
         environment.get("GEMINI_MODEL") or DEFAULT_GEMINI_MODEL,
         include_remarkable=include_remarkable,
         include_google_drive=include_google_drive,
+        checkpoint_callback=(
+            (lambda: _publish_checkpoint("Markdown"))
+            if environment.get("OUTPUT_GITHUB_REPOSITORY", "").strip()
+            else None
+        ),
     )
 
 
