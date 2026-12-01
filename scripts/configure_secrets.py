@@ -649,10 +649,24 @@ def _oauth_rclone_configuration(
                 "and rerun this command."
             ) from error
         except subprocess.CalledProcessError as error:
-            raise SetupError(
-                f"{provider_label} sign-in did not finish. Rerun this command and complete the "
-                "sign-in and approval in your browser."
-            ) from error
+            if _yes_no(
+                f"{provider_label} automatic sign-in failed. Open interactive rclone config to finish manually?",
+                default=True,
+            ):
+                try:
+                    subprocess.run(
+                        ["rclone", "--config", str(config_path), "config"], check=True
+                    )
+                except (FileNotFoundError, subprocess.CalledProcessError) as manual_error:
+                    raise SetupError(
+                        f"{provider_label} sign-in did not finish. Rerun this command and complete "
+                        "the sign-in and approval in your browser."
+                    ) from manual_error
+            else:
+                raise SetupError(
+                    f"{provider_label} sign-in did not finish. Rerun this command and complete the "
+                    "sign-in and approval in your browser."
+                ) from error
 
         try:
             config_content = config_path.read_text(encoding="utf-8")
@@ -751,6 +765,28 @@ def _ask_onedrive_output_destination(
     return f"{remote_name}:{folder}"
 
 
+def _detect_local_rclone_config() -> tuple[Path, list[str]] | None:
+    """Return the user's local rclone config path and remotes if any exist."""
+    if not shutil.which("rclone"):
+        return None
+    try:
+        config_output = _run_captured(["rclone", "config", "file"])
+        remotes_output = _run_captured(["rclone", "listremotes"])
+    except SetupError:
+        return None
+    remotes = [line.strip() for line in remotes_output.splitlines() if line.strip()]
+    if not remotes or not config_output:
+        return None
+    config_path_text = config_output.splitlines()[-1].strip().strip('"')
+    path_prefix = "Configuration file is stored at:"
+    if config_path_text.startswith(path_prefix):
+        config_path_text = config_path_text[len(path_prefix) :].strip().strip('"')
+    config_path = Path(config_path_text)
+    if not config_path.is_file():
+        return None
+    return config_path, remotes
+
+
 def _configure_outputs(
     secrets: dict[str, str],
     no_browser: bool,
@@ -764,6 +800,18 @@ def _configure_outputs(
     )
     _ensure_existing_cloud_outputs_selected(existing_secrets or set(), selected)
     if "Google Drive" in selected or "OneDrive" in selected:
+        local_remotes: set[str] = set()
+        if rclone_config is None:
+            detected = _detect_local_rclone_config()
+            if detected is not None:
+                detected_path, detected_remotes = detected
+                if _yes_no(
+                    f"Found existing local rclone remotes ({', '.join(detected_remotes)}). Reuse them?",
+                    default=True,
+                ):
+                    rclone_config = detected_path
+                    local_remotes = set(detected_remotes)
+
         use_google_oauth = False
         use_onedrive_oauth = False
         if "Google Drive" in selected:
@@ -782,6 +830,13 @@ def _configure_outputs(
                 use_onedrive_oauth = _yes_no(
                     "Set up OneDrive with guided OAuth? Choose No to use an existing "
                     "or manual rclone remote",
+                    default=True,
+                )
+        elif "OneDrive" in selected and local_remotes:
+            has_onedrive = any("onedrive" in r.casefold() for r in local_remotes)
+            if not has_onedrive:
+                use_onedrive_oauth = _yes_no(
+                    "No OneDrive remote found in local rclone config. Set up OneDrive with guided OAuth?",
                     default=True,
                 )
 

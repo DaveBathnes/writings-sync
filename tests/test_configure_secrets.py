@@ -34,6 +34,14 @@ from scripts.configure_secrets import (
 class ConfigureSecretsTests(unittest.TestCase):
     """Ensure the wizard safely reuses credentials and scopes secret updates."""
 
+    def setUp(self):
+        patcher = patch(
+            "scripts.configure_secrets._detect_local_rclone_config",
+            return_value=None,
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     @patch("builtins.input", side_effect=["", "", "", "", "onyx", "1", ""])
     @patch("scripts.configure_secrets._read_secret_file")
     @patch("scripts.configure_secrets._open_page")
