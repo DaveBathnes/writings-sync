@@ -1,4 +1,4 @@
-# writings-sync
+# Writings sync
 
 Automatically sync handwritten and typed notes from **Google Drive** (such as Onyx Boox exports) and **reMarkable Connect** into clean **Markdown** and **PDFs**. GitHub Actions checks for updates every 30 minutes and publishes results to your chosen storage destinations—this repository contains only processor code, never your personal notes.
 
