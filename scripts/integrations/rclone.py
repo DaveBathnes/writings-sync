@@ -4,13 +4,22 @@ from __future__ import annotations
 
 import configparser
 import os
+import re
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
+if __package__:
+    from ..common import obscure_name
+else:
+    from common import obscure_name
+
 
 Destination = tuple[str, str]
+_RCLONE_LOG_PATH_PATTERN = re.compile(
+    r"^((?:<\d+>)?(?:ERROR|WARNING|NOTICE)\s*:\s*)(.+?)(:\s+.+)$"
+)
 
 
 def validate_destinations(destinations: list[Destination], config_content: str) -> None:
@@ -54,9 +63,36 @@ def create_environment(config_content: str) -> tuple[tempfile.TemporaryDirectory
     return temporary_directory, environment
 
 
+def _sanitize_rclone_line(line: str) -> str:
+    """Obscure file/folder paths in rclone error or warning log lines."""
+    stripped = line.rstrip("\r\n")
+    ending = line[len(stripped) :]
+    match = _RCLONE_LOG_PATH_PATTERN.match(stripped)
+    if not match:
+        return line
+    prefix, target, suffix = match.groups()
+    return f"{prefix}[{obscure_name(target.strip())}]{suffix}{ending}"
+
+
 def _copy(command: list[str], environment: dict[str, str]) -> None:
-    """Run an rclone copy and explain the Drive service-account quota failure."""
-    command = [*command, "--stats=30s", "--stats-one-line"]
+    """Run an rclone copy with rate-limit pacing and sanitized log output."""
+    command = [
+        *command,
+        "--stats=30s",
+        "--stats-one-line",
+        "--tpslimit",
+        "5",
+        "--tpslimit-burst",
+        "5",
+        "--checkers",
+        "4",
+        "--transfers",
+        "2",
+        "--retries",
+        "5",
+        "--low-level-retries",
+        "10",
+    ]
     output: list[str] = []
     with subprocess.Popen(
         command,
@@ -67,7 +103,7 @@ def _copy(command: list[str], environment: dict[str, str]) -> None:
     ) as process:
         if process.stdout is not None:
             for line in process.stdout:
-                print(line, end="", flush=True)
+                print(_sanitize_rclone_line(line), end="", flush=True)
                 output.append(line)
         return_code = process.wait()
 

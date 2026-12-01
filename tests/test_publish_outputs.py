@@ -46,8 +46,28 @@ class OutputPublishingTests(unittest.TestCase):
 
         self.assertIn("Transferred: 1 MiB / 1 MiB", output.getvalue())
         self.assertIn("--stats-one-line", popen.call_args.args[0])
+        self.assertIn("--tpslimit", popen.call_args.args[0])
         self.assertNotIn("--progress", popen.call_args.args[0])
         self.assertFalse(popen.call_args.kwargs["stdout"] is None)
+        run.assert_not_called()
+
+    @patch("scripts.integrations.rclone.subprocess.run")
+    @patch("scripts.integrations.rclone.subprocess.Popen")
+    def test_rclone_copy_obscures_paths_in_error_logs(self, popen, run):
+        """Obscure personal note/folder paths if rclone emits an ERROR line."""
+        popen.return_value = FakeRcloneProcess(
+            "<3>ERROR : reMarkable/2. Libraries/Blog: rateLimitExceeded\n"
+        )
+        output = io.StringIO()
+
+        with redirect_stdout(output):
+            _copy(["rclone", "copy", "source", "remote"], {})
+
+        logged = output.getvalue()
+        self.assertNotIn("Blog", logged)
+        self.assertNotIn("reMarkable/2. Libraries", logged)
+        self.assertIn("<3>ERROR : [", logged)
+        self.assertIn("rateLimitExceeded", logged)
         run.assert_not_called()
 
     def test_publishes_all_output_directories_to_each_configured_remote(self):
