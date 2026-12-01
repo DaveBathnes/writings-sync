@@ -1,9 +1,9 @@
 name: writings-sync
 
 on:
-  workflow_dispatch:
   schedule:
-    - cron: "11,41 * * * *"
+    - cron: "11,41 * * * *" 
+  workflow_dispatch:
 
 concurrency:
   group: writings-sync
