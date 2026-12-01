@@ -10,9 +10,9 @@ import sys
 import tempfile
 from pathlib import Path
 
-if __package__:
+try:
     from ..common import obscure_name
-else:
+except ImportError:
     from common import obscure_name
 
 
