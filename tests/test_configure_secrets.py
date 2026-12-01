@@ -48,11 +48,10 @@ class ConfigureSecretsTests(unittest.TestCase):
         with self.assertRaisesRegex(SetupError, "Do not enter the folder name"):
             _configure_google_drive({}, no_browser=True)
 
+    @patch("scripts.configure_secrets._find_local_service_account_files", return_value=[])
     @patch(
         "builtins.input",
         side_effect=[
-            "",
-            "",
             "",
             "",
             "https://drive.google.com/drive/u/0/folders/abc_123?usp=sharing",
@@ -63,7 +62,7 @@ class ConfigureSecretsTests(unittest.TestCase):
     @patch("scripts.configure_secrets._read_secret_file")
     @patch("scripts.configure_secrets._open_page")
     def test_google_drive_setup_extracts_folder_id_from_url(
-        self, _open_page, read_secret_file, _input
+        self, _open_page, read_secret_file, _input, _find_keys
     ):
         """Accept the copied folder link and store only its ID for the workflow."""
         read_secret_file.return_value = json.dumps(
@@ -74,6 +73,39 @@ class ConfigureSecretsTests(unittest.TestCase):
         _configure_google_drive(secrets, no_browser=True)
 
         self.assertEqual(secrets["GOOGLE_DRIVE_FOLDER_ID"], "abc_123")
+
+    @patch("scripts.configure_secrets._find_local_service_account_files")
+    @patch(
+        "builtins.input",
+        side_effect=[
+            "",
+            "",
+            "1AbCdEfGhIjKlMnOpQrStUvWxYz",
+            "",
+            "",
+        ],
+    )
+    def test_google_drive_setup_uses_detected_key_and_raw_folder_id(
+        self, _input, find_keys
+    ):
+        """Auto-detect local service-account JSON and accept a raw Drive folder ID."""
+        with tempfile.TemporaryDirectory() as temporary:
+            key_path = Path(temporary) / "drive-key.json"
+            key_path.write_text(
+                json.dumps(
+                    {"type": "service_account", "client_email": "reader@example.com"}
+                ),
+                encoding="utf-8",
+            )
+            find_keys.return_value = [(key_path, "reader@example.com")]
+            secrets = {}
+
+            _configure_google_drive(secrets, no_browser=True)
+
+        self.assertEqual(
+            secrets["GOOGLE_DRIVE_FOLDER_ID"], "1AbCdEfGhIjKlMnOpQrStUvWxYz"
+        )
+        self.assertEqual(secrets["GOOGLE_DRIVE_DEVICE_FOLDER_LEVELS"], "1")
 
     @patch("scripts.configure_secrets.urllib.request.urlopen")
     @patch(

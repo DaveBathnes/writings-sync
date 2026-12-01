@@ -92,20 +92,23 @@ def _read_secret_file(label: str) -> str:
 
 
 def _google_drive_folder_id(folder_url: str) -> str:
-    """Extract a folder ID from a Google Drive folder URL."""
+    """Extract a folder ID from a Google Drive folder URL or accept a raw folder ID."""
+    text = folder_url.strip()
     match = re.fullmatch(
         r"https?://drive\.google\.com/(?:drive/(?:u/\d+/)?folders|folders)/"
         r"([A-Za-z0-9_-]+)/?(?:[?#].*)?",
-        folder_url.strip(),
+        text,
     )
-    if not match:
-        raise SetupError(
-            "That is not a Google Drive folder URL. Open the source folder in Drive "
-            "and paste its browser URL (for example, "
-            "https://drive.google.com/drive/folders/1AbC...). Do not enter the "
-            "folder name, such as 'onyx'."
-        )
-    return match.group(1)
+    if match:
+        return match.group(1)
+    if re.fullmatch(r"[A-Za-z0-9_-]{20,}", text):
+        return text
+    raise SetupError(
+        "That is not a Google Drive folder URL. Open the source folder in Drive "
+        "and paste its browser URL (for example, "
+        "https://drive.google.com/drive/folders/1AbC...). Do not enter the "
+        "folder name, such as 'onyx'."
+    )
 
 
 def _required_hidden_value(label: str) -> str:
@@ -218,33 +221,76 @@ def _processor_repository() -> str:
             "GitHub repository."
         )
     print(f"\nActions secrets will be changed in: {repository}")
-    if input("Type this repository name to confirm: ").strip() != repository:
-        raise SetupError("Repository confirmation did not match; no secrets were changed.")
+    if not _yes_no(f"Update secrets in {repository}?", default=True):
+        raise SetupError("Repository confirmation cancelled; no secrets were changed.")
     return repository
+
+
+def _find_local_service_account_files() -> list[tuple[Path, str]]:
+    """Return local JSON files that look like Google service-account keys."""
+    found: list[tuple[Path, str]] = []
+    seen: set[Path] = set()
+    for directory in (Path.cwd(), Path.home() / "Downloads"):
+        if not directory.is_dir():
+            continue
+        for candidate in sorted(directory.glob("*.json")):
+            resolved = candidate.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            try:
+                data = json.loads(candidate.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                continue
+            if (
+                isinstance(data, dict)
+                and data.get("type") == "service_account"
+                and isinstance(data.get("client_email"), str)
+                and data.get("client_email")
+            ):
+                found.append((candidate, data["client_email"]))
+    return found
 
 
 def _configure_google_drive(secrets: dict[str, str], no_browser: bool) -> None:
     """Guide creation of a read-only Drive source and collect its credentials."""
-    _open_page(
-        "Create or select a Google Cloud project",
-        "https://console.cloud.google.com/projectcreate",
-        no_browser,
-    )
-    input("Create/select the project, then press Enter to continue.")
-    _open_page(
-        "Enable the Google Drive API for that project",
-        "https://console.cloud.google.com/apis/library/drive.googleapis.com",
-        no_browser,
-    )
-    input("Enable the API, then press Enter to continue.")
-    _open_page(
-        "Create a service account and JSON key",
-        "https://console.cloud.google.com/iam-admin/serviceaccounts",
-        no_browser,
-    )
-    input("Create the service account, download its JSON key, then press Enter.")
+    service_account_json = ""
+    local_keys = _find_local_service_account_files()
+    if local_keys:
+        key_path, client_email = local_keys[0]
+        if _yes_no(
+            f"Found service-account key {key_path.name} ({client_email}). Use it?",
+            default=True,
+        ):
+            service_account_json = key_path.read_text(encoding="utf-8")
 
-    service_account_json = _read_secret_file("the downloaded service-account JSON key")
+    if not service_account_json:
+        if not _yes_no(
+            "Do you already have a Google service-account JSON key file?",
+            default=True,
+        ):
+            _open_page(
+                "Create or select a Google Cloud project",
+                "https://console.cloud.google.com/projectcreate",
+                no_browser,
+            )
+            input("Create/select the project, then press Enter to continue.")
+            _open_page(
+                "Enable the Google Drive API for that project",
+                "https://console.cloud.google.com/apis/library/drive.googleapis.com",
+                no_browser,
+            )
+            input("Enable the API, then press Enter to continue.")
+            _open_page(
+                "Create a service account and JSON key",
+                "https://console.cloud.google.com/iam-admin/serviceaccounts",
+                no_browser,
+            )
+            input("Create the service account, download its JSON key, then press Enter.")
+
+        service_account_json = _read_secret_file(
+            "the downloaded service-account JSON key"
+        )
     try:
         service_account: Any = json.loads(service_account_json)
     except json.JSONDecodeError as error:
@@ -363,6 +409,12 @@ def _configure_gemini(
     if existing and "GEMINI_API_KEY" in existing and _yes_no(
         "Reuse the existing Gemini API key?", default=True
     ):
+        return
+    env_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if env_key and _yes_no(
+        "Use GEMINI_API_KEY from your current environment?", default=True
+    ):
+        secrets["GEMINI_API_KEY"] = env_key
         return
     _open_page("Create a Gemini API key", "https://aistudio.google.com/apikey", no_browser)
     secrets["GEMINI_API_KEY"] = _required_hidden_value("Gemini API key")
@@ -712,14 +764,30 @@ def _configure_outputs(
         )
 
     if "private GitHub repository" in selected:
-        print(
-            "Create the private output repository with an initial commit, such as a README, "
-            "so the sync can clone it."
-        )
-        _open_page("Create the private output repository", "https://github.com/new", no_browser)
         output_repository = input("Private output repository (owner/repository): ").strip()
         if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", output_repository):
             raise SetupError("Enter the output repository as owner/repository.")
+        repo_check = subprocess.run(
+            ["gh", "repo", "view", output_repository],
+            capture_output=True,
+            text=True,
+        )
+        if repo_check.returncode == 0:
+            print(f"Found existing repository {output_repository}; reusing it.")
+        elif _yes_no(
+            f"{output_repository} does not exist yet. Create it as a private repo now?",
+            default=True,
+        ):
+            _run_captured(
+                ["gh", "repo", "create", output_repository, "--private", "--add-readme"]
+            )
+            print(f"Created private repository {output_repository} with an initial README.")
+        else:
+            print(
+                "Create the private output repository with an initial commit, such as a README, "
+                "so the sync can clone it."
+            )
+            _open_page("Create the private output repository", "https://github.com/new", no_browser)
         _open_page(
             "Create a fine-grained token for that repository",
             "https://github.com/settings/personal-access-tokens/new",
@@ -806,7 +874,10 @@ def apply_secrets(repository: str, secrets: dict[str, str], existing: set[str]) 
         f"{', '.join(preserved) if preserved else '(none)'}"
     )
     print("Secret values will not be printed or passed as command-line arguments.")
-    if input(f"Type APPLY to update {repository}: ").strip() != "APPLY":
+    confirm = input(
+        f"Apply these secrets to {repository}? [y/N] (or type APPLY): "
+    ).strip().casefold()
+    if confirm not in {"y", "yes", "apply"}:
         print("Cancelled; no secrets were changed.")
         return False
 
