@@ -1,4 +1,4 @@
-name: writings-sync
+name: sync
 
 on:
   schedule:
