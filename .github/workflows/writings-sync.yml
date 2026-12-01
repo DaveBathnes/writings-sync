@@ -7,7 +7,7 @@ on:
 
 concurrency:
   group: writings-sync
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 permissions:
   contents: read
