@@ -167,7 +167,7 @@ class ConfigureSecretsTests(unittest.TestCase):
     @patch("builtins.print")
     @patch("scripts.configure_secrets._open_page")
     @patch("scripts.configure_secrets._register_remarkable_device")
-    @patch("scripts.configure_secrets._yes_no", return_value=True)
+    @patch("scripts.configure_secrets._yes_no", side_effect=[True, False])
     def test_remarkable_setup_reuses_existing_device_token(
         self, yes_no, register, open_page, _print
     ):
@@ -190,7 +190,7 @@ class ConfigureSecretsTests(unittest.TestCase):
 
     @patch("scripts.configure_secrets._open_page")
     @patch("scripts.configure_secrets._required_hidden_value")
-    @patch("scripts.configure_secrets._yes_no", return_value=True)
+    @patch("scripts.configure_secrets._yes_no", side_effect=[True, False])
     def test_gemini_setup_reuses_existing_api_key(self, yes_no, hidden_value, open_page):
         """Avoid requesting or replacing a key when an existing one is retained."""
         secrets = {}
@@ -468,6 +468,50 @@ class ConfigureSecretsTests(unittest.TestCase):
         )
         rclone_configuration.assert_not_called()
 
+    @patch("scripts.configure_secrets._rclone_configuration")
+    @patch(
+        "scripts.configure_secrets._rclone_config_for_remotes",
+        side_effect=lambda content, remotes: content,
+    )
+    @patch(
+        "scripts.configure_secrets._ask_onedrive_output_destination",
+        return_value="onedrive:Documents/Writings",
+    )
+    @patch(
+        "scripts.configure_secrets._onedrive_oauth_configuration",
+        return_value="[onedrive]\ntype = onedrive\n",
+    )
+    @patch(
+        "scripts.configure_secrets._select_options",
+        return_value={"OneDrive"},
+    )
+    def test_onedrive_only_setup_uses_guided_sign_in(
+        self,
+        _select,
+        oauth_configuration,
+        ask_destination,
+        config_for_remotes,
+        rclone_configuration,
+    ):
+        """Keep OneDrive output setup out of rclone's interactive text menu."""
+        secrets = {}
+
+        _configure_outputs(secrets, no_browser=False)
+
+        self.assertEqual(
+            secrets,
+            {
+                "OUTPUT_ONEDRIVE_REMOTE": "onedrive:Documents/Writings",
+                "RCLONE_CONFIG_CONTENT": "[onedrive]\ntype = onedrive\n",
+            },
+        )
+        oauth_configuration.assert_called_once_with(initial_config_content="")
+        ask_destination.assert_called_once_with()
+        config_for_remotes.assert_called_once_with(
+            "[onedrive]\ntype = onedrive\n", {"onedrive"}
+        )
+        rclone_configuration.assert_not_called()
+
     @patch("scripts.configure_secrets._rclone_config_for_remotes")
     @patch(
         "scripts.configure_secrets._ask_rclone_destination",
@@ -482,7 +526,7 @@ class ConfigureSecretsTests(unittest.TestCase):
         "scripts.configure_secrets._google_drive_oauth_configuration",
         return_value="[writings-sync-output]\ntype = drive\ntoken = oauth-token\n",
     )
-    @patch("scripts.configure_secrets._yes_no", return_value=True)
+    @patch("scripts.configure_secrets._yes_no", side_effect=[True, False])
     @patch(
         "scripts.configure_secrets._select_options",
         return_value={"Google Drive", "OneDrive"},

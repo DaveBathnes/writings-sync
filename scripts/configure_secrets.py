@@ -38,6 +38,7 @@ MANAGED_SECRETS = frozenset(
     }
 )
 GOOGLE_DRIVE_OUTPUT_REMOTE = "writings-sync-output"
+ONEDRIVE_OUTPUT_REMOTE = "onedrive"
 
 
 class SetupError(RuntimeError):
@@ -605,24 +606,23 @@ def _ask_rclone_destination(label: str, remotes: set[str]) -> str:
         )
 
 
-def _google_drive_oauth_configuration(
+def _oauth_rclone_configuration(
+    provider_label: str,
+    remote_name: str,
+    backend: str,
+    create_args: tuple[str, ...] = (),
     initial_config_content: str = "",
-    remote_name: str = GOOGLE_DRIVE_OUTPUT_REMOTE,
+    notice: str = "",
 ) -> str:
-    """Create a temporary Google Drive remote using browser-based OAuth sign-in."""
+    """Create a temporary rclone remote using browser-based OAuth sign-in."""
     if not shutil.which("rclone"):
         raise SetupError(
             "rclone is not installed. Install it once from https://rclone.org/install/ "
             "and rerun this command; you will not need to configure rclone yourself."
         )
 
-    print(
-        "A Google sign-in page will open in your browser (or rclone will show a link "
-        "to open). Sign in with the account that can edit your output folder. Google "
-        "will ask you to let rclone access Drive so the workflow can upload your files; "
-        "review that request before approving. Enter your password only on Google's "
-        "page; this wizard never asks for or sees it."
-    )
+    if notice:
+        print(notice)
     with tempfile.TemporaryDirectory(prefix="writings-sync-rclone-") as temporary:
         config_path = Path(temporary) / "rclone.conf"
         if initial_config_content:
@@ -636,9 +636,8 @@ def _google_drive_oauth_configuration(
                     "config",
                     "create",
                     remote_name,
-                    "drive",
-                    "scope",
-                    "drive",
+                    backend,
+                    *create_args,
                     "config_is_local",
                     "true",
                 ],
@@ -651,7 +650,7 @@ def _google_drive_oauth_configuration(
             ) from error
         except subprocess.CalledProcessError as error:
             raise SetupError(
-                "Google sign-in did not finish. Rerun this command and complete the "
+                f"{provider_label} sign-in did not finish. Rerun this command and complete the "
                 "sign-in and approval in your browser."
             ) from error
 
@@ -659,15 +658,53 @@ def _google_drive_oauth_configuration(
             config_content = config_path.read_text(encoding="utf-8")
         except (OSError, UnicodeError) as error:
             raise SetupError(
-                "Google sign-in finished, but rclone did not save its sign-in details. "
+                f"{provider_label} sign-in finished, but rclone did not save its sign-in details. "
                 "Please rerun this command."
             ) from error
         if not config_content.strip():
             raise SetupError(
-                "Google sign-in finished, but rclone saved an empty configuration. "
+                f"{provider_label} sign-in finished, but rclone saved an empty configuration. "
                 "Please rerun this command."
             )
         return config_content
+
+
+def _google_drive_oauth_configuration(
+    initial_config_content: str = "",
+    remote_name: str = GOOGLE_DRIVE_OUTPUT_REMOTE,
+) -> str:
+    """Create a temporary Google Drive remote using browser-based OAuth sign-in."""
+    return _oauth_rclone_configuration(
+        "Google",
+        remote_name,
+        "drive",
+        ("scope", "drive"),
+        initial_config_content=initial_config_content,
+        notice=(
+            "A Google sign-in page will open in your browser (or rclone will show a link "
+            "to open). Sign in with the account that can edit your output folder. Google "
+            "will ask you to let rclone access Drive so the workflow can upload your files; "
+            "review that request before approving. Enter your password only on Google's "
+            "page; this wizard never asks for or sees it."
+        ),
+    )
+
+
+def _onedrive_oauth_configuration(
+    initial_config_content: str = "",
+    remote_name: str = ONEDRIVE_OUTPUT_REMOTE,
+) -> str:
+    """Create a temporary OneDrive remote using browser-based OAuth sign-in."""
+    return _oauth_rclone_configuration(
+        "OneDrive",
+        remote_name,
+        "onedrive",
+        initial_config_content=initial_config_content,
+        notice=(
+            "A Microsoft sign-in page will open in your browser (or rclone will show a link "
+            "to open). Sign in with the OneDrive account for your output folder."
+        ),
+    )
 
 
 def _google_drive_output_remote_name(remotes: set[str]) -> str:
@@ -695,6 +732,25 @@ def _ask_google_drive_output_destination(
     return f"{remote_name}:{folder}"
 
 
+def _ask_onedrive_output_destination(
+    remote_name: str = ONEDRIVE_OUTPUT_REMOTE,
+) -> str:
+    """Ask for an easy-to-understand folder path within OneDrive."""
+    folder = (
+        input(
+            "Which OneDrive folder should receive the outputs? [Documents/Writings]: "
+        )
+        .strip()
+        .strip("/")
+        or "Documents/Writings"
+    )
+    if "\\" in folder or any(part in {".", ".."} for part in folder.split("/")):
+        raise SetupError(
+            "Enter a OneDrive folder name or path, such as Documents/Writings."
+        )
+    return f"{remote_name}:{folder}"
+
+
 def _configure_outputs(
     secrets: dict[str, str],
     no_browser: bool,
@@ -709,6 +765,7 @@ def _configure_outputs(
     _ensure_existing_cloud_outputs_selected(existing_secrets or set(), selected)
     if "Google Drive" in selected or "OneDrive" in selected:
         use_google_oauth = False
+        use_onedrive_oauth = False
         if "Google Drive" in selected:
             if selected == {"Google Drive"} and rclone_config is None:
                 use_google_oauth = True
@@ -718,31 +775,58 @@ def _configure_outputs(
                     "provided or standard rclone configuration",
                     default=True,
                 )
-
-        if use_google_oauth:
-            remotes: set[str] = set()
-            initial_config_content = ""
-            if rclone_config is not None:
-                remotes, initial_config_content = _rclone_configuration(rclone_config)
-            google_remote = _google_drive_output_remote_name(remotes)
-            if initial_config_content or google_remote != GOOGLE_DRIVE_OUTPUT_REMOTE:
-                config_content = _google_drive_oauth_configuration(
-                    initial_config_content, google_remote
-                )
+        if "OneDrive" in selected and rclone_config is None:
+            if "Google Drive" not in selected:
+                use_onedrive_oauth = True
             else:
-                config_content = _google_drive_oauth_configuration()
-            remotes.add(f"{google_remote}:")
-            if "OneDrive" in selected and rclone_config is None:
-                remotes, config_content = _rclone_configuration(
+                use_onedrive_oauth = _yes_no(
+                    "Set up OneDrive with guided OAuth? Choose No to use an existing "
+                    "or manual rclone remote",
+                    default=True,
+                )
+
+        if use_google_oauth or use_onedrive_oauth:
+            remotes: set[str] = set()
+            config_content = ""
+            if rclone_config is not None:
+                remotes, config_content = _rclone_configuration(rclone_config)
+            selected_remotes: set[str] = set()
+            if use_google_oauth:
+                google_remote = _google_drive_output_remote_name(remotes)
+                if config_content or google_remote != GOOGLE_DRIVE_OUTPUT_REMOTE:
+                    config_content = _google_drive_oauth_configuration(
+                        config_content, google_remote
+                    )
+                else:
+                    config_content = _google_drive_oauth_configuration()
+                remotes.add(f"{google_remote}:")
+                google_destination = (
+                    _ask_google_drive_output_destination()
+                    if google_remote == GOOGLE_DRIVE_OUTPUT_REMOTE
+                    else _ask_google_drive_output_destination(google_remote)
+                )
+                secrets["OUTPUT_GOOGLE_DRIVE_REMOTE"] = google_destination
+                selected_remotes.add(google_remote)
+            if use_onedrive_oauth:
+                config_content = _onedrive_oauth_configuration(
                     initial_config_content=config_content
                 )
-            if google_remote == GOOGLE_DRIVE_OUTPUT_REMOTE:
-                google_destination = _ask_google_drive_output_destination()
-            else:
-                google_destination = _ask_google_drive_output_destination(google_remote)
-            secrets["OUTPUT_GOOGLE_DRIVE_REMOTE"] = google_destination
-            selected_remotes = {google_remote}
-            if "OneDrive" in selected:
+                remotes.add(f"{ONEDRIVE_OUTPUT_REMOTE}:")
+                secrets["OUTPUT_ONEDRIVE_REMOTE"] = _ask_onedrive_output_destination()
+                selected_remotes.add(ONEDRIVE_OUTPUT_REMOTE)
+            if "Google Drive" in selected and not use_google_oauth:
+                if rclone_config is None and not config_content:
+                    remotes, config_content = _rclone_configuration()
+                google_drive_remote = _ask_rclone_destination(
+                    "Google Drive output", remotes
+                )
+                secrets["OUTPUT_GOOGLE_DRIVE_REMOTE"] = google_drive_remote
+                selected_remotes.add(google_drive_remote.partition(":")[0])
+            if "OneDrive" in selected and not use_onedrive_oauth:
+                if rclone_config is None:
+                    remotes, config_content = _rclone_configuration(
+                        initial_config_content=config_content
+                    )
                 onedrive_remote = _ask_rclone_destination("OneDrive output", remotes)
                 secrets["OUTPUT_ONEDRIVE_REMOTE"] = onedrive_remote
                 selected_remotes.add(onedrive_remote.partition(":")[0])
@@ -790,7 +874,9 @@ def _configure_outputs(
             _open_page("Create the private output repository", "https://github.com/new", no_browser)
         _open_page(
             "Create a fine-grained token for that repository",
-            "https://github.com/settings/personal-access-tokens/new",
+            "https://github.com/settings/personal-access-tokens/new"
+            "?name=writings-sync-output"
+            "&description=Read%2Fwrite+access+to+writings-sync+output+repo",
             no_browser,
         )
         print("Limit the token to that one repository and grant Contents: read and write.")
