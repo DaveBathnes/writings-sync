@@ -32,7 +32,7 @@ Set optional non-secret tuning values under **Settings → Secrets and variables
 | `GEMINI_PAGES_PER_BATCH` | `5` | Maximum number of PDF pages sent per Gemini API request (falls back to single-page on delimiter mismatch). |
 | `GEMINI_MAX_RUNTIME_SECONDS` | `300` | Soft time budget in seconds for the Gemini step (default 5 minutes) so completed work is saved and published well before the 25-minute job timeout. |
 | `GEMINI_MAX_REQUESTS_PER_RUN` | `20` | Maximum Gemini API requests per workflow run (`0` disables) to cap per-run API spend; remaining work resumes on the next run. |
-| `GEMINI_MAX_REQUESTS_PER_DAY` | `50` | Maximum Gemini API requests per UTC day across all scheduled runs (`0` disables) so 30-minute cron runs cannot burn unbounded daily spend on a large backlog. |
+| `GEMINI_MAX_REQUESTS_PER_DAY` | `50` | Maximum Gemini API requests per UTC day across all scheduled runs (`0` disables) so recurring runs cannot burn unbounded daily spend on a large backlog. |
 | `GEMINI_CHECKPOINT_NOTES` | `5` | Push intermediate `Markdown/` checkpoints to the private GitHub repo after every N completed notes (`0` disables). |
 
 ## reMarkable Device Profiles

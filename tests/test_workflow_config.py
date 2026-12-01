@@ -46,7 +46,7 @@ class WorkflowConfigurationTests(unittest.TestCase):
         self.assertIn("GITHUB_OUTPUT_CONFIGURED", workflow)
         self.assertIn("GOOGLE_DRIVE_FOLDER_ID", workflow)
         self.assertIn("RMAPI_CONFIG_YAML", workflow)
-        self.assertIn('cron: "11,41 * * * *"', workflow)
+        self.assertIn('cron: "17 7-23 * * *"', workflow)
         self.assertIn("timeout-minutes: 25", workflow)
         self.assertIn("group: sync-docs", workflow)
 

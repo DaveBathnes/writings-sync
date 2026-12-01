@@ -2,7 +2,7 @@ name: sync
 
 on:
   schedule:
-    - cron: "11,41 * * * *"
+    - cron: "17 7-23 * * *"
   workflow_dispatch:
 
 concurrency:
