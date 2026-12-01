@@ -15,10 +15,10 @@ class WorkflowConfigurationTests(unittest.TestCase):
             Path(__file__).parents[1]
             / ".github"
             / "workflows"
-            / "writings-sync.yml"
+            / "sync.yml"
         ).read_text(encoding="utf-8")
 
-        self.assertIn("name: writings-sync", workflow)
+        self.assertIn("name: sync", workflow)
         self.assertIn("contents: read", workflow)
         self.assertIn("id-token: write", workflow)
         self.assertNotIn("contents: write", workflow)
@@ -48,7 +48,7 @@ class WorkflowConfigurationTests(unittest.TestCase):
         self.assertIn("RMAPI_CONFIG_YAML", workflow)
         self.assertIn('cron: "11,41 * * * *"', workflow)
         self.assertIn("timeout-minutes: 25", workflow)
-        self.assertIn("group: writings-sync", workflow)
+        self.assertIn("group: sync-docs", workflow)
 
     def test_workflow_file_is_valid_yaml(self):
         """Catch syntax mistakes before GitHub Actions tries to load the workflow."""
@@ -56,7 +56,7 @@ class WorkflowConfigurationTests(unittest.TestCase):
             Path(__file__).parents[1]
             / ".github"
             / "workflows"
-            / "writings-sync.yml"
+            / "sync.yml"
         ).read_text(encoding="utf-8")
 
         yaml.safe_load(workflow)
@@ -67,7 +67,7 @@ class WorkflowConfigurationTests(unittest.TestCase):
             Path(__file__).parents[1]
             / ".github"
             / "workflows"
-            / "writings-sync.yml"
+            / "sync.yml"
         ).read_text(encoding="utf-8")
 
         nix_setup = workflow.index(
@@ -132,7 +132,7 @@ class WorkflowConfigurationTests(unittest.TestCase):
             Path(__file__).parents[1]
             / ".github"
             / "workflows"
-            / "writings-sync.yml"
+            / "sync.yml"
         ).read_text(encoding="utf-8")
 
         rmapi_cache = workflow.index("id: rmapi-cache")
@@ -151,7 +151,7 @@ class WorkflowConfigurationTests(unittest.TestCase):
             Path(__file__).parents[1]
             / ".github"
             / "workflows"
-            / "writings-sync.yml"
+            / "sync.yml"
         ).read_text(encoding="utf-8")
         install_steps = [
             step
@@ -172,7 +172,7 @@ class WorkflowConfigurationTests(unittest.TestCase):
             Path(__file__).parents[1]
             / ".github"
             / "workflows"
-            / "writings-sync.yml"
+            / "sync.yml"
         ).read_text(encoding="utf-8")
         render_step = workflow.split(
             "      - name: Render changed reMarkable documents", maxsplit=1
@@ -193,7 +193,7 @@ class WorkflowConfigurationTests(unittest.TestCase):
             Path(__file__).parents[1]
             / ".github"
             / "workflows"
-            / "writings-sync.yml"
+            / "sync.yml"
         ).read_text(encoding="utf-8")
         transcription_step = workflow.split(
             "      - name: Transcribe changed documents with Gemini", maxsplit=1

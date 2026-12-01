@@ -6,8 +6,8 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: writings-sync
-  cancel-in-progress: true
+  group: sync-docs
+  cancel-in-progress: false
 
 permissions:
   contents: read
