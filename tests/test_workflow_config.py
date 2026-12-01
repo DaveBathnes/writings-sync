@@ -76,8 +76,8 @@ class WorkflowConfigurationTests(unittest.TestCase):
         cache_setup = workflow.index(
             "uses: DeterminateSystems/magic-nix-cache-action@"
         )
-        image_restore = workflow.index("uses: actions/cache/restore@v4")
-        image_save = workflow.index("uses: actions/cache/save@v4")
+        image_restore = workflow.index("uses: actions/cache/restore@v6")
+        image_save = workflow.index("uses: actions/cache/save@v6")
         render_notes = workflow.index("run: python scripts/run_pipeline.py render")
         transcribe_notes = workflow.index(
             "run: python scripts/run_pipeline.py transcribe"
@@ -115,7 +115,7 @@ class WorkflowConfigurationTests(unittest.TestCase):
             workflow,
         )
         self.assertIn("if: env.REMARKABLE_RENDER_REQUIRED == 'true'", image_restore_step)
-        self.assertIn("uses: actions/cache/restore@v4", image_restore_step)
+        self.assertIn("uses: actions/cache/restore@v6", image_restore_step)
         self.assertIn("continue-on-error: true", image_restore_step)
         self.assertIn(
             "steps.remarks-image-cache.outputs.cache-hit != 'true'",
@@ -160,9 +160,9 @@ class WorkflowConfigurationTests(unittest.TestCase):
         ]
 
         self.assertEqual(len(install_steps), 2)
-        self.assertIn("github.event_name == 'workflow_dispatch'", install_steps[0])
+        self.assertIn("inputs.force_publish == true", install_steps[0])
         self.assertIn("GITHUB_OUTPUT_CONFIGURED != 'true'", install_steps[0])
-        self.assertIn("github.event_name != 'workflow_dispatch'", install_steps[1])
+        self.assertIn("!(github.event_name == 'workflow_dispatch' && inputs.force_publish == true)", install_steps[1])
         self.assertIn("REMARKABLE_SOURCE_CHANGED == 'true'", install_steps[1])
         self.assertIn("GOOGLE_DRIVE_SOURCE_CHANGED == 'true'", install_steps[1])
 

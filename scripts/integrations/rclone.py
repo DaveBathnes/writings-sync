@@ -81,6 +81,7 @@ def _copy(command: list[str], environment: dict[str, str]) -> None:
         "--stats=30s",
         "--stats-one-line",
         "--fast-list",
+        "--no-update-modtime",
         "--tpslimit",
         "12",
         "--tpslimit-burst",

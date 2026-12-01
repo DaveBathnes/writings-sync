@@ -4,6 +4,12 @@ on:
   schedule:
     - cron: "17 7-23 * * *"
   workflow_dispatch:
+    inputs:
+      force_publish:
+        description: "Re-upload all output folders even when unchanged"
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: sync-docs
@@ -24,7 +30,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Validate configuration
         env:
@@ -44,19 +50,19 @@ jobs:
       - name: Cache rmapi executable
         id: rmapi-cache
         if: env.REMARKABLE_ENABLED == 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/rmapi
           key: rmapi-${{ runner.os }}-${{ runner.arch }}-aa60dac8a8dbb1b4eb6a25f2caf2f3daea573373
 
       - name: Set up Go for rmapi
         if: env.REMARKABLE_ENABLED == 'true' && steps.rmapi-cache.outputs.cache-hit != 'true'
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: "stable"
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -66,7 +72,7 @@ jobs:
         run: python -m pip install --requirement requirements.txt
 
       - name: Install rclone for cloud output publication
-        if: env.RCLONE_CONFIGURED == 'true' && (env.GITHUB_OUTPUT_CONFIGURED != 'true' || github.event_name == 'workflow_dispatch')
+        if: env.RCLONE_CONFIGURED == 'true' && (env.GITHUB_OUTPUT_CONFIGURED != 'true' || (github.event_name == 'workflow_dispatch' && inputs.force_publish == true))
         run: sudo apt-get update && sudo apt-get install --no-install-recommends -y rclone
 
       - name: Restore and sync configured sources
@@ -90,7 +96,7 @@ jobs:
         id: remarks-image-cache
         if: env.REMARKABLE_RENDER_REQUIRED == 'true'
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/remarks-image.tar
           # Bump fontconfig-v1 when the image build customization changes.
@@ -119,7 +125,7 @@ jobs:
       - name: Save Remarks Docker image
         if: always() && env.REMARKS_IMAGE_CACHE_READY == 'true' && steps.remarks-image-cache.outputs.cache-hit != 'true'
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: ${{ runner.temp }}/remarks-image.tar
           key: remarks-image-${{ runner.os }}-${{ runner.arch }}-2b0caff897bb0d6dda57f6dc1b0e2fb08f73f051-78cc855faf4382e44b781c23bf9f456b924ef0e2-fontconfig-v1
@@ -140,16 +146,16 @@ jobs:
         run: python scripts/run_pipeline.py transcribe
 
       - name: Install rclone for changed cloud outputs
-        if: always() && steps.sync.outcome == 'success' && env.RCLONE_CONFIGURED == 'true' && env.GITHUB_OUTPUT_CONFIGURED == 'true' && github.event_name != 'workflow_dispatch' && (env.REMARKABLE_SOURCE_CHANGED == 'true' || env.GOOGLE_DRIVE_SOURCE_CHANGED == 'true')
+        if: always() && steps.sync.outcome == 'success' && env.RCLONE_CONFIGURED == 'true' && env.GITHUB_OUTPUT_CONFIGURED == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.force_publish == true) && (env.REMARKABLE_SOURCE_CHANGED == 'true' || env.GOOGLE_DRIVE_SOURCE_CHANGED == 'true')
         run: sudo apt-get update && sudo apt-get install --no-install-recommends -y rclone
 
       - name: Publish updated outputs
-        if: always() && steps.sync.outcome == 'success' && (env.REMARKABLE_SOURCE_CHANGED == 'true' || env.GOOGLE_DRIVE_SOURCE_CHANGED == 'true' || github.event_name == 'workflow_dispatch')
+        if: always() && steps.sync.outcome == 'success' && (env.REMARKABLE_SOURCE_CHANGED == 'true' || env.GOOGLE_DRIVE_SOURCE_CHANGED == 'true' || (github.event_name == 'workflow_dispatch' && inputs.force_publish == true))
         env:
           RCLONE_CONFIG_CONTENT: ${{ secrets.RCLONE_CONFIG_CONTENT }}
           OUTPUT_GOOGLE_DRIVE_REMOTE: ${{ secrets.OUTPUT_GOOGLE_DRIVE_REMOTE }}
           OUTPUT_ONEDRIVE_REMOTE: ${{ secrets.OUTPUT_ONEDRIVE_REMOTE }}
           OUTPUT_GITHUB_REPOSITORY: ${{ secrets.OUTPUT_GITHUB_REPOSITORY }}
           OUTPUT_GITHUB_TOKEN: ${{ secrets.OUTPUT_GITHUB_TOKEN }}
-          FORCE_OUTPUT_PUBLISH: ${{ github.event_name == 'workflow_dispatch' }}
+          FORCE_OUTPUT_PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.force_publish == true }}
         run: python scripts/run_pipeline.py publish
