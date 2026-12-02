@@ -1,54 +1,47 @@
 # Architecture & Troubleshooting
 
-## Pipeline Stages
+## How a Run Works
 
-`.github/workflows/sync.yml` runs `scripts/run_pipeline.py` through five sequential phases:
+`.github/workflows/sync.yml` runs `scripts/run_pipeline.py` in five steps:
 
-1. **`validate`** — Verifies secret/variable pairings and writes workflow flags (`REMARKABLE_ENABLED`, `GOOGLE_DRIVE_ENABLED`, `RCLONE_CONFIGURED`, `GITHUB_OUTPUT_CONFIGURED`) to `$GITHUB_ENV` without exposing secret values.
-2. **`sync`** — Restores managed archive folders from the private GitHub repository first (using cloud storage only to bootstrap missing folders). Runs incremental `rmapi -ni mget -i` for reMarkable and batched folder queries for Google Drive PDFs. If new source files arrived, checkpoints `Raw/`, `GoogleDrive/`, and `Markdown/` immediately.
-3. **`render`** — Deduplicates `Raw/reMarkable/*.rmdoc` by internal document UUID (`lastModified` + newly added archive tie-breaking) and compares SHA-256 digests against `Markdown/.remarkable-render-state.json`. Unpacks **only** changed documents directly into isolated Xochitl folders and renders them inside a **single** cached Remarks Docker container. Typed-only notebooks bypass PDF rendering and emit structured Markdown directly. Checkpoints `reMarkable/` and `Markdown/` before Gemini runs.
-4. **`transcribe`** — Rasterizes changed PDF pages to 144 DPI JPEGs and sends uncached pages to Gemini (up to `GEMINI_PAGES_PER_BATCH` pages per request) with model-tier fallback (`gemini-4-carbon` → `gemini-4-hydrogen` → `gemini-4-neon`) and automatic top-tier upgrades on later runs. Enforces runtime (`300s`), per-run (`20`), and daily (`50`) request budgets, pushes mid-run GitHub checkpoints every 5 notes, and saves page-level progress in `Markdown/.transcription-state.json`.
-5. **`publish`** — Commits final updates to the private GitHub archive (reusing the runner-local checkout from `restore`) and uploads only files changed since `Markdown/.cloud-sync-state.json` via `rclone copy --files-from` (falling back to full copy on initial bootstrap or `force_publish: true`).
+1. **`validate`** — Checks which sources and outputs are configured without printing secret values.
+2. **`sync`** — Restores existing outputs from your private GitHub repo, downloads only new/changed `.rmdoc` files from reMarkable and PDFs from Google Drive, and checkpoints raw changes.
+3. **`render`** — Deduplicates reMarkable notebooks by UUID, renders only changed `.rmdoc` files in a cached Remarks Docker container, and emits Markdown directly for typed-only notes.
+4. **`transcribe`** — Converts changed PDF pages to 144 DPI JPEGs and sends uncached pages to Gemini within your time/request budgets, checkpointing to GitHub every 5 notes.
+5. **`publish`** — Pushes final updates to your private GitHub repo, then uploads only files changed since `Markdown/.cloud-sync-state.json` via `rclone copy --files-from` (or full folders on first run or `force_publish: true`).
 
-## Caching, Privacy & Efficiency Design
+## Caching & Privacy
 
-| Layer | Mechanism |
+| Area | How it stays fast and private |
 | :--- | :--- |
-| **`rmapi` binary** | Cached in GitHub Actions by OS, arch, and pinned commit; Go is installed only on a cache miss. |
-| **Remarks Docker image** | Built once with Nix (patching bundled RMC fontconfig) and saved as `remarks-image.tar` in Actions cache; Nix setup is skipped on cache hits. |
-| **Per-document rendering** | `Markdown/.remarkable-render-state.json` tracks each UUID's archive SHA-256, device profile, and output paths so unchanged `.rmdoc` files are neither unpacked nor passed to Docker. |
-| **Page-level Gemini cache** | `Markdown/.transcription-state.json` caches transcripts per page, model tier, and PDF digest so unchanged pages never incur repeat Gemini calls. |
-| **Incremental cloud sync** | `Markdown/.cloud-sync-state.json` tracks the last synced GitHub commit so `rclone` uploads only newly changed non-dot files via `--files-from`. |
-| **Public log privacy** | Public Actions logs obscure personal filenames/paths as `[8-hex-hash]` (including `rclone` error lines) and use `git commit --quiet` and `rclone --stats-one-line`; full paths are written only to `Markdown/.sync.log` inside your private GitHub repo. |
-| **No-op runs** | When neither source has changes or pending deferred work, rendering, Gemini transcription, `rclone` installation, and publishing are skipped completely. |
+| **Tools** | `rmapi` and the Remarks Docker image are cached in GitHub Actions (`Go` and `Nix` are skipped on cache hits). |
+| **Rendering & Gemini** | `Markdown/.remarkable-render-state.json` and `Markdown/.transcription-state.json` track file hashes and completed pages so unchanged work is never repeated. |
+| **Cloud uploads** | `Markdown/.cloud-sync-state.json` tracks the last synced GitHub commit so `rclone` transfers only new or modified files. |
+| **Public log privacy** | Public Actions logs replace personal filenames with `[hash]` (including `rclone` errors). Full file paths are logged only to `Markdown/.sync.log` inside your private GitHub repo. |
+| **No-op runs** | If nothing changed and no work is pending, rendering, Gemini, `rclone` install, and publishing all skip. |
 
-## Codebase Layout
+## Scripts
 
-| Path | Responsibility |
+| File | Purpose |
 | :--- | :--- |
-| `scripts/run_pipeline.py` | CLI entry point for workflow phases (`validate`, `sync`, `render`, `transcribe`, `publish`, `process`). |
-| `scripts/configure_secrets.py` | Interactive local setup wizard and targeted secret repair commands. |
-| `scripts/common.py` | Portable filename sanitization, streaming SHA-256 hashing, path obscuring, private `.sync.log`, and atomic JSON helpers. |
-| `scripts/sync_google_drive.py` | Multi-device PDF deduplication, manifest tracking (`.google-drive-sync.json`), and stale-file pruning. |
-| `scripts/prepare_remarkable.py` | Safe `.rmdoc` extraction, UUID deduplication across moved/renamed archives, and isolated staging. |
-| `scripts/remarks_renderer.py` | Container-side runner adding hardware profiles, native typed-text extraction, and `--batch` execution. |
-| `scripts/publish_remarkable_pdfs.py` | Copies rendered PDFs, writes typed-only Markdown notes, and persists Remarks sidecars. |
-| `scripts/transcribe_pdfs.py` | MuPDF page rasterization, model-tier fallback/upgrade, cost budgets, and Markdown assembly. |
-| `scripts/publish_outputs.py` | Authoritative GitHub restore/checkpointing and incremental `--files-from` cloud orchestration. |
-| `scripts/integrations/google_drive.py` | Read-only Drive v3 client and batched breadth-first folder listing. |
-| `scripts/integrations/remarkable.py` | `rmapi` build/auth, Remarks Nix/Docker lifecycle, and incremental render state management. |
-| `scripts/integrations/gemini.py` | Multi-page batching, Mermaid/form/task-list transcription prompt, pacing, and exponential backoff retry policy. |
-| `scripts/integrations/rclone.py` | Remote config validation, rate-limit retries, sanitized output, and `--files-from` / full `rclone copy`. |
+| `scripts/run_pipeline.py` | Orchestrates `validate`, `sync`, `render`, `transcribe`, and `publish` |
+| `scripts/configure_secrets.py` | Interactive local setup wizard |
+| `scripts/common.py` | Safe filenames, SHA-256 hashing, `[hash]` log obscuring, and private `.sync.log` |
+| `scripts/sync_google_drive.py` | Deduplicates and syncs Google Drive PDFs |
+| `scripts/prepare_remarkable.py` | Unpacks `.rmdoc` files and deduplicates by UUID |
+| `scripts/remarks_renderer.py` | Runs Remarks inside Docker with hardware profiles and typed-text extraction |
+| `scripts/publish_remarkable_pdfs.py` | Saves rendered PDFs and typed-only Markdown notes |
+| `scripts/transcribe_pdfs.py` | Rasterizes PDFs, manages Gemini budgets/fallbacks, and builds Markdown |
+| `scripts/publish_outputs.py` | Restores/pushes the private GitHub archive and triggers incremental cloud syncs |
+| `scripts/integrations/` | API and CLI wrappers for Google Drive, reMarkable/Remarks, Gemini, and `rclone` |
 
 ## Troubleshooting
 
-| Symptom / Log Message | Cause | Resolution |
+| Problem | Cause | Fix |
 | :--- | :--- | :--- |
-| **Google Drive 404** during `sync` | `GOOGLE_DRIVE_FOLDER_ID` is a display name/bad ID, or the folder wasn't shared with the service account. | Share the folder with the service account `client_email` as **Viewer**, then run `py scripts/configure_secrets.py --update-google-drive-folder` and paste the full browser URL. |
-| **`storageQuotaExceeded`** during cloud `publish` | Google Drive output remote uses a service account on a personal My Drive folder. | Switch Drive output to OAuth via `py scripts/configure_secrets.py --update-google-drive-output` (or target a Google Workspace Shared Drive). |
-| **`400 ObjectHandle is Invalid`** during OneDrive setup | Non-interactive `rclone config create` picked a SharePoint/Business drive (`b!...`) on your Microsoft account. | Reuse an existing `onedrive:` remote from local `rclone.conf` or accept the interactive `rclone config` fallback to select your Personal OneDrive. |
-| **`missing the rclone remote section`** | `RCLONE_CONFIG_CONTENT` was overwritten without one of your active cloud remotes. | Re-run `py scripts/configure_secrets.py`, select **all** active cloud destinations, or delete the unused `OUTPUT_*_REMOTE` secret in GitHub. |
-| **Gemini HTTP `429` or `503`** | Rate limit or temporary model overload. | Automatic: falls back across `GEMINI_MODEL_TIERS`, checkpoints completed pages, and resumes/upgrades on later runs. |
-| **`Unknown template name`** in render logs | Notebook uses a reMarkable background template not bundled in upstream Remarks. | Benign warning: handwriting strokes still render normally; verify whether the background grid/lines matter for that note. |
-| **`Some data has not been read` / `Unknown block type`** | Newer reMarkable format metadata encountered by upstream parser in permissive mode. | Benign warning unless strokes appear missing; inspect the generated PDF/Markdown for that note. |
-| **`Chrome/Chromium not found`** in render logs | Remarks selected its built-in Cairo SVG-to-PDF converter instead of headless Chrome. | Expected inside the minimal Nix container; PDF rendering completes via Cairo. |
+| **Google Drive 404** in `sync` | Bad folder ID, or folder wasn't shared with the service account | Share the folder with the service account `client_email` as **Viewer**, then run `py scripts/configure_secrets.py --update-google-drive-folder`. |
+| **`storageQuotaExceeded`** in `publish` | Google Drive output uses a service account on personal My Drive | Switch Drive output to OAuth with `py scripts/configure_secrets.py --update-google-drive-output` (or use a Shared Drive). |
+| **`400 ObjectHandle is Invalid`** on OneDrive setup | Non-interactive OAuth picked a SharePoint/Business drive | Reuse an existing `onedrive:` remote from local `rclone.conf` or use the interactive `rclone config` fallback to pick Personal OneDrive. |
+| **`missing the rclone remote section`** | `RCLONE_CONFIG_CONTENT` lost one of your active remotes | Re-run `py scripts/configure_secrets.py` and select all active cloud outputs. |
+| **Gemini `429` or `503`** | Rate limit or temporary model outage | Handled automatically via retries, model-tier fallback, and deferral to the next run. |
+| **Benign render warnings** | `Unknown template name`, `Unknown block type`, or `Chrome/Chromium not found` | Normal inside the minimal Remarks container; Cairo renders the PDFs cleanly. |

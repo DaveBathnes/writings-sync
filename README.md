@@ -1,86 +1,57 @@
 # Writings Sync
 
-Automatically sync handwritten and typed notes from **reMarkable** and **Onyx Boox / Google Drive** into clean **Markdown** and **PDFs**. GitHub Actions runs on a daytime hourly schedule (`07:17–23:17 UTC`) and publishes results to your chosen storage destinations — this public repository contains only processor code, never your personal notes.
+Sync handwritten and typed notes from **reMarkable** and **Onyx Boox / Google Drive** into clean **Markdown** and **PDFs**. GitHub Actions checks for changes every hour during the day (`07:17–23:17 UTC`) and saves outputs to your own private storage — this repo holds only code, never your notes.
 
 ```mermaid
 flowchart LR
-    GD["Google Drive / Boox<br/>(PDFs)"] --> Sync["1. Sync"]
-    RM["reMarkable Connect<br/>(.rmdoc)"] --> Sync
-    Sync --> Render["2. Render<br/>(Remarks PDF & Typed Text)"]
-    Render --> Transcribe["3. Transcribe<br/>(Gemini Markdown)"]
-    Transcribe --> GH["Private GitHub Repo<br/>(Primary Checkpoint)"]
-    Transcribe --> Cloud["Google Drive / OneDrive<br/>(Incremental rclone Mirror)"]
+    GD["Google Drive / Boox"] --> Sync["1. Sync"]
+    RM["reMarkable Connect"] --> Sync
+    Sync --> Render["2. Render"]
+    Render --> Transcribe["3. Transcribe (Gemini)"]
+    Transcribe --> GH["Private GitHub Repo"]
+    Transcribe --> Cloud["Google Drive / OneDrive"]
 ```
 
-## Choose Your Setup
+## Pick Your Options
 
-Pick either tablet source (or both) and at least one destination:
-
-| Choice | Options | Notes |
+| Step | Options | How it works |
 | :--- | :--- | :--- |
-| **Note Sources** | **reMarkable** *(Connect cloud)* · **Google Drive** *(Onyx Boox / PDFs)* · **Both** | Boox/Drive syncs exported PDFs via a read-only service account; reMarkable pairs once with a device code and converts typed-only notes directly to Markdown. |
-| **Destinations** | **Private GitHub Repo** *(recommended)* · **Google Drive** · **OneDrive** | A private GitHub repo gives atomic mid-run checkpoints and enables fast `--files-from` cloud uploads. |
-
-## Features
-
-- **Incremental end-to-end:** Only new or changed source files are downloaded, unpacked, rendered, transcribed, and uploaded to cloud storage (`--files-from`).
-- **Native + handwritten Markdown:** Typed-only reMarkable notebooks convert directly to clean Markdown without redundant PDFs; mixed and handwritten pages pair Gemini transcriptions with Mermaid diagrams, task lists, and clean headings.
-- **Cost & privacy guardrails:** Enforces per-run (`20` requests / `5m`) and daily (`50` requests/day) Gemini budgets with model-tier fallback and automatic top-tier upgrades. Public Actions logs obscure personal filenames as `[hash]`, while full paths go only to `Markdown/.sync.log` in your private archive.
-- **Multi-tablet deduplication:** Picks the newest copy across per-device Boox folders and deduplicates moved or renamed reMarkable notes by document UUID.
+| **Source(s)** | **reMarkable** · **Google Drive (Boox / PDFs)** · **Both** | reMarkable pairs via a one-time code and converts typed-only notes directly to Markdown. Google Drive uses a read-only service account and keeps the newest copy across devices. |
+| **Output(s)** | **Private GitHub Repo** *(recommended)* · **Google Drive** · **OneDrive** | A private GitHub repo gives fast mid-run checkpoints and lets cloud uploads transfer only changed files. |
 
 ## Quick Start
 
-### Prerequisites
+You'll need **Python 3.10+**, **GitHub CLI (`gh`)**, and **`rclone`** (only if syncing outputs to Google Drive or OneDrive).
 
-- **Python 3.10+** ([download](https://www.python.org/downloads/))
-- **GitHub CLI (`gh`)** ([install](https://cli.github.com/)) — Windows: `winget install --id GitHub.cli --exact`
-- **`rclone`** *(only if publishing to Google Drive or OneDrive)* ([install](https://rclone.org/install/)) — Windows: `winget install --id Rclone.Rclone --exact`
-
-### Setup in 4 Steps
-
-1. **Fork & clone:** Fork this repository, enable **GitHub Actions** in your fork, and clone it locally.
+1. **Fork & clone** this repository, and enable **GitHub Actions** in your fork.
 2. **Run the setup wizard:**
    ```powershell
-   # Windows
-   py scripts/configure_secrets.py
-
-   # macOS / Linux
-   python3 scripts/configure_secrets.py
+   py scripts/configure_secrets.py        # Windows
+   python3 scripts/configure_secrets.py   # macOS / Linux
    ```
-3. **Follow the prompts:** Pick your sources (`reMarkable` and/or `Google Drive / Boox`), enter a Gemini API key, and choose your output destinations (the wizard auto-detects local service-account keys, `rclone.conf` remotes, and creates your private GitHub archive repo if needed).
-4. **Start the first sync:** In your fork on GitHub, open **Actions → sync → Run workflow** (leave `force_publish` unchecked for normal incremental runs). Scheduled runs execute hourly from `07:17` to `23:17 UTC`.
+3. **Follow the prompts** to connect your tablet source(s), Gemini API key, and output destination(s).
+4. **Run the first sync** in GitHub under **Actions → sync → Run workflow**.
 
-> [!TIP]
-> Need to update just one setting later (such as your Drive source URL or OAuth output token) or pass an existing `rclone.conf`? See the [Setup Guide](docs/setup.md#updating-existing-credentials).
+## Output Folders
 
-## Output Folder Layout
-
-Managed folders are written to the root of your private GitHub archive repository and/or inside your configured Google Drive / OneDrive output folder:
-
-| Folder | Contents | Deletion Policy |
-| :--- | :--- | :--- |
-| `Raw/reMarkable/` | Incremental `.rmdoc` archive from reMarkable Connect | Non-deleting archive |
-| `GoogleDrive/` *(or `Boox/`)* | Latest deduplicated PDFs synced from Google Drive | Mirrors source moves/removals in GitHub; copy-only in cloud |
-| `reMarkable/` | Rendered PDFs preserving your reMarkable folder tree | Deduplicated by document UUID; omits typed-only notes |
-| `Markdown/` | Generated `.md` notes and `assets/` page images *(plus private dot-files in GitHub only)* | Mirrors active notes in GitHub; copy-only in cloud |
+| Folder | What's in it |
+| :--- | :--- |
+| `Raw/reMarkable/` | Unmodified `.rmdoc` backups from reMarkable Connect |
+| `GoogleDrive/` *(or `Boox/`)* | Latest deduplicated PDFs from Google Drive |
+| `reMarkable/` | Rendered reMarkable PDFs (omits typed-only notes) |
+| `Markdown/` | Clean `.md` notes and `assets/` page images |
 
 ## Documentation
 
-Browse the full docs in [`docs/`](docs/index.md) (also published via GitHub Pages when enabled on your fork):
+- **[Setup Guide](docs/setup.md)** — Connecting reMarkable, Boox/Drive, Gemini, and outputs
+- **[Configuration Reference](docs/configuration.md)** — Secrets, tuning variables, device profiles, and Gemini limits
+- **[Architecture & Troubleshooting](docs/architecture.md)** — How caching, privacy, and error recovery work
 
-- **[Setup Guide](docs/setup.md)** — Walkthrough for reMarkable vs. Boox/Google Drive, private GitHub archives, guided OAuth, and targeted secret updates.
-- **[Configuration Reference](docs/configuration.md)** — All GitHub Actions secrets, optional tuning variables, reMarkable hardware profiles (`Paper Pro`, `Paper Pro Move`, `Paper Pure`), and Gemini budget/retry policy.
-- **[Architecture & Troubleshooting](docs/architecture.md)** — Pipeline stages, incremental caching/checkpointing internals, privacy design, and common error fixes.
-
-## Local Checks
-
-Install dependencies and run the unit test suite (no live cloud or paid Gemini calls are made):
+## Local Tests
 
 ```bash
 python -m pip install -r requirements.txt
 python -m unittest discover -s tests -v
 ```
 
-## License
-
-MIT. See [LICENSE](LICENSE).
+MIT License — see [LICENSE](LICENSE).
