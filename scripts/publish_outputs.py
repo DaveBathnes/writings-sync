@@ -456,24 +456,48 @@ def _cloud_changed_files(
         ]
         if not managed_paths:
             return [], head_commit
+        diff_command = [
+            "git",
+            "-C",
+            str(repository_path),
+            "diff",
+            "--name-only",
+            "--diff-filter=ACMRT",
+            last_commit,
+            head_commit,
+            "--",
+            *managed_paths,
+        ]
         diff = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(repository_path),
-                "diff",
-                "--name-only",
-                "--diff-filter=ACMRT",
-                last_commit,
-                head_commit,
-                "--",
-                *managed_paths,
-            ],
+            diff_command,
             check=False,
             capture_output=True,
             text=True,
             env=environment,
         )
+        if diff.returncode != 0:
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(repository_path),
+                    "fetch",
+                    "--depth=1",
+                    "origin",
+                    last_commit,
+                ],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=environment,
+            )
+            diff = subprocess.run(
+                diff_command,
+                check=False,
+                capture_output=True,
+                text=True,
+                env=environment,
+            )
         if diff.returncode != 0 or not isinstance(diff.stdout, str):
             return None, head_commit
         changed: list[Path] = []
