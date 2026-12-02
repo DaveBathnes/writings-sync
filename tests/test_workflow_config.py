@@ -47,7 +47,7 @@ class WorkflowConfigurationTests(unittest.TestCase):
         self.assertIn("GOOGLE_DRIVE_FOLDER_ID", workflow)
         self.assertIn("RMAPI_CONFIG_YAML", workflow)
         self.assertIn('cron: "17 7-23 * * *"', workflow)
-        self.assertIn("timeout-minutes: 25", workflow)
+        self.assertIn("timeout-minutes: 45", workflow)
         self.assertIn("group: sync-docs", workflow)
 
     def test_workflow_file_is_valid_yaml(self):

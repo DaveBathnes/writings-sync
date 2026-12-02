@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 try:
@@ -91,9 +92,13 @@ def _copy(command: list[str], environment: dict[str, str]) -> None:
         "--transfers",
         "4",
         "--retries",
-        "5",
+        "3",
         "--low-level-retries",
-        "10",
+        "5",
+        "--contimeout",
+        "30s",
+        "--timeout",
+        "2m",
     ]
     output: list[str] = []
     with subprocess.Popen(
@@ -196,6 +201,7 @@ def publish_outputs(
                 if not source_path.is_dir():
                     continue
                 destination = f"{remote.rstrip('/')}/{output_directory.as_posix()}"
+                started = time.monotonic()
                 _copy(
                     [
                         "rclone",
@@ -207,7 +213,11 @@ def publish_outputs(
                     ],
                     environment,
                 )
-                print(f"Published {output_directory}/ to {provider} ({remote}).")
+                elapsed = time.monotonic() - started
+                print(
+                    f"Published {output_directory}/ to {provider} ({remote}) "
+                    f"in {elapsed:.1f}s."
+                )
                 copied += 1
     finally:
         temporary_directory.cleanup()
