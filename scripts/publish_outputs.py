@@ -15,12 +15,14 @@ from pathlib import Path
 from typing import Iterator
 
 if __package__:
+    from .common import read_json_dict, write_json_atomic
     from .integrations.rclone import (
         publish_outputs as publish_rclone_outputs,
         restore_outputs as restore_rclone_outputs,
         validate_destinations as validate_rclone_destinations,
     )
 else:
+    from common import read_json_dict, write_json_atomic
     from integrations.rclone import (
         publish_outputs as publish_rclone_outputs,
         restore_outputs as restore_rclone_outputs,
@@ -29,6 +31,7 @@ else:
 
 
 OUTPUT_DIRECTORIES = (Path("Raw"), Path("reMarkable"), Path("Markdown"))
+CLOUD_SYNC_STATE_PATH = Path("Markdown") / ".cloud-sync-state.json"
 SMALL_FILE_COMPARE_BYTES = 65_536
 
 
@@ -409,6 +412,83 @@ def restore_outputs(
     )
 
 
+def _github_head_commit(repository_path: Path, environment: dict[str, str]) -> str:
+    """Return the current 40-char HEAD SHA of repository_path, or empty string."""
+    result = subprocess.run(
+        ["git", "-C", str(repository_path), "rev-parse", "HEAD"],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=environment,
+    )
+    if result.returncode != 0 or not isinstance(result.stdout, str):
+        return ""
+    sha = result.stdout.strip()
+    return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else ""
+
+
+def _cloud_changed_files(
+    source_root: Path,
+    github_repository: str,
+    github_token: str,
+    output_directories: tuple[Path, ...],
+) -> tuple[list[Path] | None, str]:
+    """Return changed non-dot files since the last cloud sync, or None for full sync."""
+    state = read_json_dict(source_root / CLOUD_SYNC_STATE_PATH)
+    last_commit = state.get("github_commit", "")
+    if not isinstance(last_commit, str):
+        last_commit = ""
+    environment = _github_environment(github_token.strip())
+    with _github_working_tree(github_repository, environment) as repository_path:
+        head_commit = _github_head_commit(repository_path, environment)
+        if (
+            not head_commit
+            or not last_commit
+            or os.environ.get("FORCE_OUTPUT_PUBLISH", "").casefold() == "true"
+        ):
+            return None, head_commit
+        if last_commit == head_commit:
+            return [], head_commit
+        managed_paths = [
+            directory.as_posix()
+            for directory in output_directories
+            if (source_root / directory).is_dir()
+        ]
+        if not managed_paths:
+            return [], head_commit
+        diff = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repository_path),
+                "diff",
+                "--name-only",
+                "--diff-filter=ACMRT",
+                last_commit,
+                head_commit,
+                "--",
+                *managed_paths,
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=environment,
+        )
+        if diff.returncode != 0 or not isinstance(diff.stdout, str):
+            return None, head_commit
+        changed: list[Path] = []
+        for line in diff.stdout.splitlines():
+            rel = line.strip()
+            if not rel:
+                continue
+            rel_path = Path(rel)
+            if any(part.startswith(".") for part in rel_path.parts):
+                continue
+            if (source_root / rel_path).is_file():
+                changed.append(rel_path)
+        return changed, head_commit
+
+
 def publish_outputs(
     source_root: Path,
     google_drive_remote: str,
@@ -448,13 +528,34 @@ def publish_outputs(
         )
 
     if destinations:
+        changed_files: list[Path] | None = None
+        head_commit = ""
+        if github_repository:
+            changed_files, head_commit = _cloud_changed_files(
+                source_root,
+                github_repository,
+                github_token,
+                output_directories,
+            )
         copied += publish_rclone_outputs(
             destinations,
             source_root,
             output_directories,
             config_content,
             exclude_internal_state=bool(github_repository),
+            changed_files=changed_files,
         )
+        if github_repository and head_commit:
+            write_json_atomic(
+                source_root / CLOUD_SYNC_STATE_PATH,
+                {"github_commit": head_commit},
+            )
+            _publish_github_outputs(
+                source_root,
+                github_repository,
+                github_token,
+                (Path("Markdown"),),
+            )
     return copied
 
 

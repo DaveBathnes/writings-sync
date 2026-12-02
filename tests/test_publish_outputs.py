@@ -765,6 +765,10 @@ class OutputPublishingTests(unittest.TestCase):
             with (
                 patch("scripts.publish_outputs.shutil.which", return_value="git"),
                 patch("scripts.publish_outputs._publish_github_outputs", return_value=1),
+                patch(
+                    "scripts.publish_outputs._cloud_changed_files",
+                    return_value=(None, ""),
+                ),
                 patch("scripts.integrations.rclone.subprocess.Popen") as popen,
             ):
                 popen.side_effect = lambda *_args, **_kwargs: FakeRcloneProcess()
@@ -781,6 +785,89 @@ class OutputPublishingTests(unittest.TestCase):
         self.assertIn("--exclude", rclone_cmd)
         self.assertIn(".*", rclone_cmd)
         self.assertIn(".*/**", rclone_cmd)
+
+    @patch("scripts.integrations.rclone.time.sleep")
+    @patch("scripts.integrations.rclone.subprocess.Popen")
+    def test_rclone_copy_retries_transient_rate_limit(self, popen, sleep):
+        """Retry rclone copy when Google Drive returns a transient rateLimitExceeded."""
+        popen.side_effect = [
+            FakeRcloneProcess(
+                "Failed to create file system: googleapi: Error 403: rateLimitExceeded\n",
+                return_code=1,
+            ),
+            FakeRcloneProcess("Transferred: 1 / 1\n", return_code=0),
+        ]
+
+        _copy(["rclone", "copy", "source", "remote"], {})
+
+        self.assertEqual(popen.call_count, 2)
+        sleep.assert_called_once_with(15)
+
+    def test_incremental_cloud_publish_uses_files_from_on_subsequent_runs(self):
+        """Upload only changed files via --files-from after the initial cloud sync."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            remote_repo = root / "remote.git"
+            subprocess.run(["git", "init", "--bare", str(remote_repo)], check=True)
+            seed = root / "seed"
+            subprocess.run(["git", "clone", str(remote_repo), str(seed)], check=True)
+            (seed / "README.md").write_text("seed\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(seed), "add", "README.md"], check=True)
+            subprocess.run(
+                ["git", "-C", str(seed), "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "init"],
+                check=True,
+            )
+            subprocess.run(["git", "-C", str(seed), "push", "origin", "HEAD:main"], check=True)
+
+            workspace = root / "workspace"
+            (workspace / "Markdown").mkdir(parents=True)
+            (workspace / "Markdown" / "a.md").write_text("alpha", encoding="utf-8")
+            (workspace / "Markdown" / "b.md").write_text("beta", encoding="utf-8")
+
+            captured_lists: list[str] = []
+
+            def fake_copy(cmd, _env):
+                if "--files-from" in cmd:
+                    idx = cmd.index("--files-from") + 1
+                    captured_lists.append(Path(cmd[idx]).read_text(encoding="utf-8"))
+
+            with (
+                patch(
+                    "scripts.publish_outputs._clone_github_repository",
+                    side_effect=lambda _repo, dest, _env: subprocess.run(
+                        ["git", "clone", str(remote_repo), str(dest)],
+                        check=True,
+                    ),
+                ),
+                patch.dict("os.environ", {"RUNNER_TEMP": str(root / "runner-temp")}, clear=False),
+                patch("scripts.integrations.rclone._copy", side_effect=fake_copy) as copy_mock,
+            ):
+                publish_outputs(
+                    workspace,
+                    "gdrive:Writings",
+                    "",
+                    "[gdrive]\ntype = drive\n",
+                    github_repository="owner/archive",
+                    github_token="token",
+                )
+                first_call_count = copy_mock.call_count
+                self.assertEqual(captured_lists, [])
+                self.assertTrue((workspace / "Markdown" / ".cloud-sync-state.json").is_file())
+
+                (workspace / "Markdown" / "b.md").write_text("beta-updated", encoding="utf-8")
+                (workspace / "Markdown" / ".sync.log").write_text("internal log", encoding="utf-8")
+                publish_outputs(
+                    workspace,
+                    "gdrive:Writings",
+                    "",
+                    "[gdrive]\ntype = drive\n",
+                    github_repository="owner/archive",
+                    github_token="token",
+                )
+
+            self.assertEqual(copy_mock.call_count, first_call_count + 1)
+            self.assertEqual(len(captured_lists), 1)
+            self.assertEqual(captured_lists[0].strip(), "Markdown/b.md")
 
 
 if __name__ == "__main__":

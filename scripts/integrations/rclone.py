@@ -18,6 +18,7 @@ except ImportError:
 
 
 Destination = tuple[str, str]
+RATE_LIMIT_RETRY_DELAYS_SECONDS = (15, 30, 60)
 _RCLONE_LOG_PATH_PATTERN = re.compile(
     r"^((?:<\d+>)?(?:ERROR|WARNING|NOTICE)\s*:\s*)(.+?)(:\s+.+)$"
 )
@@ -75,8 +76,17 @@ def _sanitize_rclone_line(line: str) -> str:
     return f"{prefix}[{obscure_name(target.strip())}]{suffix}{ending}"
 
 
+def _is_rate_limit_error(details: str) -> bool:
+    """Return True when rclone failed due to a transient provider rate limit."""
+    lowered = details.lower()
+    return any(
+        marker in lowered
+        for marker in ("ratelimitexceeded", "too many requests", "http error 429")
+    )
+
+
 def _copy(command: list[str], environment: dict[str, str]) -> None:
-    """Run an rclone copy with rate-limit pacing and sanitized log output."""
+    """Run an rclone copy with rate-limit pacing, retries, and sanitized log output."""
     command = [
         *command,
         "--stats=30s",
@@ -100,25 +110,27 @@ def _copy(command: list[str], environment: dict[str, str]) -> None:
         "--timeout",
         "2m",
     ]
-    output: list[str] = []
-    with subprocess.Popen(
-        command,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        env=environment,
-    ) as process:
-        if process.stdout is not None:
-            for line in process.stdout:
-                print(_sanitize_rclone_line(line), end="", flush=True)
-                output.append(line)
-        return_code = process.wait()
+    max_attempts = 1 + len(RATE_LIMIT_RETRY_DELAYS_SECONDS)
+    for attempt in range(max_attempts):
+        output: list[str] = []
+        with subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env=environment,
+        ) as process:
+            if process.stdout is not None:
+                for line in process.stdout:
+                    print(_sanitize_rclone_line(line), end="", flush=True)
+                    output.append(line)
+            return_code = process.wait()
 
-    if return_code:
-        error = subprocess.CalledProcessError(
-            return_code, command, output="".join(output)
-        )
-        details = error.stdout if isinstance(error.stdout, str) else ""
+        if not return_code:
+            return
+
+        details = "".join(output)
+        error = subprocess.CalledProcessError(return_code, command, output=details)
         if "storagequotaexceeded" in details.lower():
             raise RuntimeError(
                 "Google Drive rejected this upload because the rclone remote is "
@@ -130,6 +142,14 @@ def _copy(command: list[str], environment: dict[str, str]) -> None:
                 "a Shared Drive or Workspace domain-wide delegation; sharing a "
                 "My Drive folder as Editor does not provide upload quota."
             ) from error
+        if attempt + 1 < max_attempts and _is_rate_limit_error(details):
+            delay = RATE_LIMIT_RETRY_DELAYS_SECONDS[attempt]
+            print(
+                f"Cloud remote hit a transient rate limit (attempt {attempt + 1}/"
+                f"{max_attempts}); retrying in {delay}s."
+            )
+            time.sleep(delay)
+            continue
         raise error
 
 
@@ -183,9 +203,13 @@ def publish_outputs(
     output_directories: tuple[Path, ...],
     config_content: str,
     exclude_internal_state: bool = False,
+    changed_files: list[Path] | None = None,
 ) -> int:
-    """Copy managed folders to each configured rclone-backed cloud destination."""
+    """Copy managed folders (or only changed_files) to each configured cloud remote."""
     if not destinations:
+        return 0
+    if changed_files is not None and not changed_files:
+        print("No cloud-visible file changes; skipping rclone upload.")
         return 0
     temporary_directory, environment = create_environment(config_content)
     copied = 0
@@ -195,6 +219,34 @@ def publish_outputs(
         else []
     )
     try:
+        if changed_files is not None:
+            files_list_path = Path(temporary_directory.name) / "changed-files.txt"
+            files_list_path.write_text(
+                "\n".join(path.as_posix() for path in changed_files) + "\n",
+                encoding="utf-8",
+            )
+            for provider, remote in destinations:
+                destination = remote.rstrip("/")
+                started = time.monotonic()
+                _copy(
+                    [
+                        "rclone",
+                        "copy",
+                        str(source_root),
+                        destination,
+                        "--files-from",
+                        str(files_list_path),
+                    ],
+                    environment,
+                )
+                elapsed = time.monotonic() - started
+                print(
+                    f"Published {len(changed_files)} changed file(s) to {provider} "
+                    f"({remote}) in {elapsed:.1f}s."
+                )
+                copied += 1
+            return copied
+
         for provider, remote in destinations:
             for output_directory in output_directories:
                 source_path = source_root / output_directory
