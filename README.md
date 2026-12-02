@@ -1,6 +1,6 @@
-# Writings sync
+# Writings Sync
 
-Automatically sync handwritten and typed notes from **Google Drive** (such as Onyx Boox exports) and **reMarkable Connect** into clean **Markdown** and **PDFs**. GitHub Actions checks for updates every 30 minutes and publishes results to your chosen storage destinations—this repository contains only processor code, never your personal notes.
+Automatically sync handwritten and typed notes from **reMarkable** and **Onyx Boox / Google Drive** into clean **Markdown** and **PDFs**. GitHub Actions runs on a daytime hourly schedule (`07:17–23:17 UTC`) and publishes results to your chosen storage destinations — this public repository contains only processor code, never your personal notes.
 
 ```mermaid
 flowchart LR
@@ -9,15 +9,24 @@ flowchart LR
     Sync --> Render["2. Render<br/>(Remarks PDF & Typed Text)"]
     Render --> Transcribe["3. Transcribe<br/>(Gemini Markdown)"]
     Transcribe --> GH["Private GitHub Repo<br/>(Primary Checkpoint)"]
-    Transcribe --> Cloud["Google Drive / OneDrive<br/>(rclone Mirror)"]
+    Transcribe --> Cloud["Google Drive / OneDrive<br/>(Incremental rclone Mirror)"]
 ```
+
+## Choose Your Setup
+
+Pick either tablet source (or both) and at least one destination:
+
+| Choice | Options | Notes |
+| :--- | :--- | :--- |
+| **Note Sources** | **reMarkable** *(Connect cloud)* · **Google Drive** *(Onyx Boox / PDFs)* · **Both** | Boox/Drive syncs exported PDFs via a read-only service account; reMarkable pairs once with a device code and converts typed-only notes directly to Markdown. |
+| **Destinations** | **Private GitHub Repo** *(recommended)* · **Google Drive** · **OneDrive** | A private GitHub repo gives atomic mid-run checkpoints and enables fast `--files-from` cloud uploads. |
 
 ## Features
 
-- **Incremental end-to-end:** Only new or modified source files are downloaded, unpacked, rendered, and sent to Gemini.
-- **Native + handwritten Markdown:** Typed-only reMarkable notebooks convert directly to clean Markdown without redundant PDFs; mixed and handwritten pages pair faithful Gemini transcriptions with embedded page images.
-- **Multi-tablet deduplication:** Automatically picks the newest note across per-device Boox folders and deduplicates moved or renamed reMarkable notes by document UUID.
-- **Resilient checkpointing:** Commits raw sources, rendered PDFs, and page-by-page Gemini progress to a private GitHub archive so interrupted runs resume without redoing work.
+- **Incremental end-to-end:** Only new or changed source files are downloaded, unpacked, rendered, transcribed, and uploaded to cloud storage (`--files-from`).
+- **Native + handwritten Markdown:** Typed-only reMarkable notebooks convert directly to clean Markdown without redundant PDFs; mixed and handwritten pages pair Gemini transcriptions with Mermaid diagrams, task lists, and clean headings.
+- **Cost & privacy guardrails:** Enforces per-run (`20` requests / `5m`) and daily (`50` requests/day) Gemini budgets with model-tier fallback and automatic top-tier upgrades. Public Actions logs obscure personal filenames as `[hash]`, while full paths go only to `Markdown/.sync.log` in your private archive.
+- **Multi-tablet deduplication:** Picks the newest copy across per-device Boox folders and deduplicates moved or renamed reMarkable notes by document UUID.
 
 ## Quick Start
 
@@ -38,8 +47,8 @@ flowchart LR
    # macOS / Linux
    python3 scripts/configure_secrets.py
    ```
-3. **Select sources & outputs:** Follow the prompts to connect Google Drive and/or reMarkable, enter a Gemini API key, and configure at least one destination (a **private GitHub repository** is recommended as the primary output). Review the summary and type `APPLY`.
-4. **Start the first sync:** In your fork on GitHub, open **Actions → writings-sync → Run workflow**. Scheduled runs execute every 30 minutes thereafter.
+3. **Follow the prompts:** Pick your sources (`reMarkable` and/or `Google Drive / Boox`), enter a Gemini API key, and choose your output destinations (the wizard auto-detects local service-account keys, `rclone.conf` remotes, and creates your private GitHub archive repo if needed).
+4. **Start the first sync:** In your fork on GitHub, open **Actions → sync → Run workflow** (leave `force_publish` unchecked for normal incremental runs). Scheduled runs execute hourly from `07:17` to `23:17 UTC`.
 
 > [!TIP]
 > Need to update just one setting later (such as your Drive source URL or OAuth output token) or pass an existing `rclone.conf`? See the [Setup Guide](docs/setup.md#updating-existing-credentials).
@@ -53,13 +62,15 @@ Managed folders are written to the root of your private GitHub archive repositor
 | `Raw/reMarkable/` | Incremental `.rmdoc` archive from reMarkable Connect | Non-deleting archive |
 | `GoogleDrive/` *(or `Boox/`)* | Latest deduplicated PDFs synced from Google Drive | Mirrors source moves/removals in GitHub; copy-only in cloud |
 | `reMarkable/` | Rendered PDFs preserving your reMarkable folder tree | Deduplicated by document UUID; omits typed-only notes |
-| `Markdown/` | Generated `.md` notes and `assets/` page images | Mirrors active notes in GitHub; copy-only in cloud |
+| `Markdown/` | Generated `.md` notes and `assets/` page images *(plus private dot-files in GitHub only)* | Mirrors active notes in GitHub; copy-only in cloud |
 
 ## Documentation
 
-- **[Setup Guide](docs/setup.md)** — Detailed walkthrough for Google Drive service accounts, reMarkable pairing, private GitHub archives, OAuth vs. Shared Drives, and targeted secret updates.
-- **[Configuration Reference](docs/configuration.md)** — All GitHub Actions secrets, repository variables, reMarkable hardware profiles (`Paper Pro`, `Paper Pro Move`, `Paper Pure`), and Gemini rate-limit settings.
-- **[Architecture & Troubleshooting](docs/architecture.md)** — Pipeline stages, incremental caching/checkpointing internals, module map, and common error fixes.
+Browse the full docs in [`docs/`](docs/index.md) (also published via GitHub Pages when enabled on your fork):
+
+- **[Setup Guide](docs/setup.md)** — Walkthrough for reMarkable vs. Boox/Google Drive, private GitHub archives, guided OAuth, and targeted secret updates.
+- **[Configuration Reference](docs/configuration.md)** — All GitHub Actions secrets, optional tuning variables, reMarkable hardware profiles (`Paper Pro`, `Paper Pro Move`, `Paper Pure`), and Gemini budget/retry policy.
+- **[Architecture & Troubleshooting](docs/architecture.md)** — Pipeline stages, incremental caching/checkpointing internals, privacy design, and common error fixes.
 
 ## Local Checks
 

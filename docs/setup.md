@@ -15,23 +15,27 @@ python3 scripts/configure_secrets.py --no-browser
 python3 scripts/configure_secrets.py --rclone-config /path/to/rclone.conf
 ```
 
-- On repeat runs, the wizard offers to keep your existing `RMAPI_DEVICE_TOKEN` and `GEMINI_API_KEY` without reading their secret values.
-- Unmentioned secrets are left untouched; to delete an unused secret completely, remove it in **Settings → Secrets and variables → Actions**.
+- **Auto-detection:** The wizard automatically checks for local Google service-account `.json` keys (in the repo folder and `Downloads`), `GEMINI_API_KEY` in your environment, and existing `rclone.conf` remotes.
+- **Safe re-runs:** Existing `RMAPI_DEVICE_TOKEN` and `GEMINI_API_KEY` secrets can be reused without re-entering them; unmentioned secrets are left untouched.
 
-## Configuring Sources
+## Choosing Your Note Source(s)
 
-Choose one or both sources when prompted:
+Choose **reMarkable**, **Onyx Boox / Google Drive**, or **both**:
+
+| Source | What You Need | Best For |
+| :--- | :--- | :--- |
+| **Onyx Boox / PDF Tablets** (`g`) | A Google Cloud service-account JSON key + shared Drive folder URL/ID | Onyx Boox, Supernote, or any tablet exporting PDFs into Google Drive |
+| **reMarkable** (`r`) | A one-time pairing code from `my.remarkable.com` | reMarkable 2, Paper Pro, and Paper Pro Move |
 
 ### 1. Google Drive PDFs (e.g., Onyx Boox)
 
 Uses a **read-only Google Cloud service account** so the sync job can only view the single Drive folder you share with it.
 
-1. Create or select a [Google Cloud project](https://console.cloud.google.com/projectcreate) and enable the [Google Drive API](https://console.cloud.google.com/apis/library/drive.googleapis.com).
-2. Create a [Service Account](https://console.cloud.google.com/iam-admin/serviceaccounts) and download a **JSON key**.
-3. Share your notes source folder in Google Drive with the service account's `client_email` as **Viewer**.
-4. Paste the **full browser URL** of that Drive folder into the wizard (e.g., `https://drive.google.com/drive/folders/1AbC...`). Do not enter the folder's display name.
-5. **Device-folder levels** (default `1`): Strips leading per-device subfolders (such as Boox's `Tablet A/Work/Note.pdf` and `Tablet B/Work/Note.pdf`) and keeps the most recently modified copy of each logical note. Set to `0` if PDFs sit directly in your shared folder hierarchy without device subfolders.
-6. **Archive folder name** (default `GoogleDrive`): Optionally rename the output archive folder (for example, `Boox`).
+1. If you already have a service-account JSON key, the wizard skips the Google Cloud setup tabs automatically. Otherwise, it opens the pages to create a [Google Cloud project](https://console.cloud.google.com/projectcreate), enable the [Google Drive API](https://console.cloud.google.com/apis/library/drive.googleapis.com), and download a [Service Account JSON key](https://console.cloud.google.com/iam-admin/serviceaccounts).
+2. Share your notes source folder in Google Drive with the service account's `client_email` as **Viewer**.
+3. Paste the **full browser URL** or **folder ID** of that Drive folder into the wizard (e.g., `https://drive.google.com/drive/folders/1AbC...`). Do not enter the folder's display name.
+4. **Device-folder levels** (default `1`): Strips leading per-device subfolders (such as Boox's `Tablet A/Work/Note.pdf` and `Tablet B/Work/Note.pdf`) and keeps the most recently modified copy of each logical note. Set to `0` if PDFs sit directly in your shared folder hierarchy without device subfolders.
+5. **Archive folder name** (default `GoogleDrive`): Optionally rename the output archive folder (for example, `Boox`).
 
 ### 2. reMarkable Connect
 
@@ -43,9 +47,10 @@ No local `rmapi` or Go installation is required.
 
 ## Configuring Gemini
 
-1. Create an API key in [Google AI Studio](https://aistudio.google.com/apikey).
+1. Create an API key in [Google AI Studio](https://aistudio.google.com/apikey) (or reuse `GEMINI_API_KEY` from your environment).
 2. Paste it into the wizard to set `GEMINI_API_KEY`.
-3. Review Google's API terms before syncing confidential or sensitive notes.
+3. **Free vs. Paid tier:** Consumer Google AI Pro subscriptions do not automatically cover API keys, though Pro subscribers can claim monthly Google Cloud credits in AI Studio and link billing to move the key to Paid / Tier 1.
+4. Review Google's API terms before syncing confidential or sensitive notes.
 
 ## Configuring Output Destinations
 
@@ -53,11 +58,11 @@ Choose at least one output destination:
 
 ### Private GitHub Repository *(Recommended Primary Output)*
 
-Using a dedicated private GitHub repository gives the pipeline fast, atomic checkpoints before and during rendering/transcription, and keeps removed notes pruned cleanly.
+Using a dedicated private GitHub repository gives the pipeline fast, atomic mid-run checkpoints, keeps removed notes pruned cleanly, and enables incremental `--files-from` cloud uploads.
 
-1. Create a **separate private repository** (e.g., `your-user/my-writings`) initialized with a commit (such as a `README.md`).
-2. Create a [Fine-grained Personal Access Token](https://github.com/settings/personal-access-tokens/new) scoped **only** to that private archive repository with **Contents: Read and write** permission.
-3. Provide `owner/repository` and the token when prompted.
+1. Enter `owner/repository` (e.g., `your-user/my-writings`). If it doesn't exist yet, the wizard offers to create it automatically as a private repository with an initial `README.md`.
+2. Create a [Fine-grained Personal Access Token](https://github.com/settings/personal-access-tokens/new?name=writings-sync-output&description=Read%2Fwrite+access+to+writings-sync+output+repo) scoped **only** to that private archive repository with **Contents: Read and write** permission.
+3. Paste the token when prompted.
 
 ### Google Drive Output
 
@@ -65,11 +70,10 @@ Using a dedicated private GitHub repository gives the pipeline fast, atomic chec
 > **Use OAuth for personal My Drive folders.** Google service accounts have zero storage quota for ordinary My Drive uploads (`storageQuotaExceeded`), even if shared as Editor. Only use a service account for a **Google Workspace Shared Drive** or domain-wide delegation.
 
 - **Guided OAuth (default):** The wizard launches browser sign-in via `rclone` and asks for a target folder path (e.g., `Writings` or `Notes/Archive`, or blank for My Drive root).
-- **Combined with OneDrive:** If you select both Google Drive and OneDrive, the wizard seeds a temporary config with Google OAuth so you can add OneDrive without touching your local rclone config.
 
 ### OneDrive Output
 
-- Select `onedrive` in the interactive `rclone config` prompt (or supply `--rclone-config`) and enter a destination such as `onedrive:Documents/Writings`.
+- **Auto-detect or Guided OAuth:** If `onedrive:` is already in your local `rclone.conf`, the wizard offers to reuse it. Otherwise, it launches OneDrive browser OAuth via `rclone` (falling back to interactive `rclone config` if your account has multiple SharePoint/Business drives) and asks for a destination folder (default `Documents/Writings`).
 
 > [!WARNING]
 > Keep cloud output folders separate from your Google Drive source folder so generated PDFs are never re-ingested as inputs.

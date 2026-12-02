@@ -137,9 +137,12 @@ def _yes_no(question: str, default: bool = True) -> bool:
 
 def _select_options(question: str, options: dict[str, str]) -> set[str]:
     """Read comma-separated menu keys and return their canonical option values."""
-    menu = ", ".join(f"{key}={label}" for key, label in options.items())
+    print(f"\n{question}:")
+    for key, label in options.items():
+        print(f"  [{key}] {label}")
+    keys_hint = "/".join(options)
     while True:
-        answer = input(f"{question} ({menu}): ").strip().casefold()
+        answer = input(f"Enter choices separated by commas ({keys_hint}): ").strip().casefold()
         selected = {part.strip() for part in answer.split(",") if part.strip()}
         if selected and selected <= options.keys():
             return {options[key] for key in selected}
@@ -1044,17 +1047,24 @@ def run_setup(
     _ensure_github_cli()
     repository = _processor_repository()
     existing = _existing_github_secrets(repository)
+    print("\n[1/4] Note Sources")
     sources = _select_options(
-        "Choose at least one source",
-        {"g": "Google Drive PDFs", "r": "reMarkable cloud"},
+        "Choose at least one tablet/note source",
+        {
+            "g": "Google Drive PDFs (Onyx Boox / PDF exports)",
+            "r": "reMarkable cloud (reMarkable 2 / Paper Pro / Move)",
+        },
     )
     secrets: dict[str, str] = {}
-    if "Google Drive PDFs" in sources:
+    if "Google Drive PDFs (Onyx Boox / PDF exports)" in sources:
         _configure_google_drive(secrets, no_browser)
-    if "reMarkable cloud" in sources:
+    if "reMarkable cloud (reMarkable 2 / Paper Pro / Move)" in sources:
         _configure_remarkable(secrets, no_browser, existing)
+    print("\n[2/4] Gemini API")
     _configure_gemini(secrets, no_browser, existing)
+    print("\n[3/4] Output Destinations")
     _configure_outputs(secrets, no_browser, rclone_config, existing)
+    print("\n[4/4] Review & Save")
     return apply_secrets(repository, secrets, existing)
 
 

@@ -1,0 +1,4 @@
+title: Writings Sync
+description: Sync handwritten and typed notes from reMarkable and Boox/Google Drive into clean Markdown and PDFs.
+theme: jekyll-theme-primer
+markdown: kramdown
