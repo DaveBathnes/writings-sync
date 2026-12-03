@@ -1,9 +1,9 @@
-# Writings Sync Docs
+# Writings Sync
 
-Turn **reMarkable** notebooks and **Onyx Boox / Google Drive** PDFs into clean **Markdown** and **PDFs** using GitHub Actions and Gemini.
+Sync **reMarkable** notebooks and **Onyx Boox / Google Drive** PDFs into clean **Markdown** and **PDFs** using GitHub Actions and Gemini.
 
-## Start Here
+## Guides
 
-1. **[Setup Guide](setup.md)** — Fork the repo, pick your tablet source(s) and output destination(s), and run `configure_secrets.py`.
-2. **[Configuration Reference](configuration.md)** — All Actions secrets, optional tuning variables, reMarkable device sizes, and Gemini cost/retry limits.
-3. **[Architecture & Troubleshooting](architecture.md)** — How incremental syncing, privacy, and common errors work.
+1. **[Setup Guide](setup.md)** — Pick your sources and outputs, then run `configure_secrets.py`.
+2. **[Configuration](configuration.md)** — Secrets, tuning variables, reMarkable page sizes, and Gemini limits.
+3. **[Architecture & Troubleshooting](architecture.md)** — How each step works, caching, privacy, and common fixes.
