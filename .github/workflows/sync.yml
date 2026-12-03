@@ -2,7 +2,7 @@ name: sync
 
 on:
   schedule:
-    - cron: "17 7-23 * * *"
+    - cron: "7,22,37,52 7-23 * * *"
   workflow_dispatch:
     inputs:
       force_publish:
