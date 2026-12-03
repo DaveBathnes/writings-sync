@@ -20,7 +20,7 @@ Set these under **Settings → Secrets and variables → Actions** on your fork.
 | `OUTPUT_ONEDRIVE_REMOTE` | OneDrive output | rclone path, e.g. `onedrive:Documents/Writings` |
 | `RCLONE_CONFIG_CONTENT` | Cloud output | rclone config holding all enabled cloud remotes |
 
-## Variables (Optional)
+## Variables (optional)
 
 | Variable | Default | What it controls |
 | :--- | :--- | :--- |
@@ -33,7 +33,7 @@ Set these under **Settings → Secrets and variables → Actions** on your fork.
 | `GEMINI_MAX_REQUESTS_PER_DAY` | `50` | Max Gemini requests per UTC day (`0` disables) |
 | `GEMINI_CHECKPOINT_NOTES` | `5` | Push `Markdown/` to GitHub every N completed notes (`0` disables) |
 
-## reMarkable Page Sizes
+## reMarkable page sizes
 
 Pages with an imported PDF always keep that PDF's size. Blank notebook pages use `REMARKABLE_DEFAULT_DEVICE` (or `REMARKABLE_DEVICE_MAP` per UUID):
 
@@ -51,7 +51,7 @@ To override one notebook, get its UUID from `Raw/reMarkable/<note>.rmdoc` (`<uui
 }
 ```
 
-## Gemini Retries & Budgets
+## Gemini retries & budgets
 
 - **Retries:** Transient errors (`408`, `429`, `5xx`, timeouts) retry up to 5 times (`10s`, `20s`, `40s`, `80s`, max `120s`).
 - **Model fallback & upgrades:** On quota or outage, transcription steps down through `gemini-4-carbon` → `gemini-4-hydrogen` → `gemini-4-neon`, saves the note, and upgrades it back to `gemini-4-carbon` on a later run.

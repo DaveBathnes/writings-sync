@@ -1,4 +1,4 @@
-# Writings Sync
+# Writings sync
 
 Sync handwritten and typed notes from **reMarkable** and **Onyx Boox / Google Drive** into clean **Markdown** and **PDFs**. GitHub Actions runs every 2 hours during the day (`07:17–23:17 UTC`) and saves outputs to your own private storage — this repo holds only code, never your notes.
 
@@ -12,14 +12,14 @@ flowchart LR
     Transcribe --> Cloud["Google Drive / OneDrive"]
 ```
 
-## Getting Started
+## Getting started
 
 Pick either tablet source (or both) and at least one destination during setup:
 
 | Pick | Options | What each does |
 | :--- | :--- | :--- |
 | **Sources** | **reMarkable** · **Google Drive (Boox / PDFs)** · **Both** | reMarkable pairs with a one-time code and converts typed-only notes straight to Markdown. Google Drive uses a read-only service account and keeps the newest copy across devices. |
-| **Outputs** | **Private GitHub Repo** *(recommended)* · **Google Drive** · **OneDrive** | A private GitHub repo saves mid-run checkpoints and lets cloud uploads send only changed files. |
+| **Outputs** | **Private GitHub repo** *(recommended)* · **Google Drive** · **OneDrive** | A private GitHub repo saves mid-run checkpoints and lets cloud uploads send only changed files. |
 
 ### Prerequisites
 
@@ -38,7 +38,7 @@ Pick either tablet source (or both) and at least one destination during setup:
 3. **Follow the prompts** to connect your tablet source(s), Gemini API key, and output destination(s).
 4. **Run the first sync** under **Actions → sync → Run workflow**.
 
-See the [Setup Guide](docs/setup.md) and [Configuration Reference](docs/configuration.md) for all options and tuning variables.
+See the [setup guide](docs/setup.md) and [configuration reference](docs/configuration.md) for all options and tuning variables.
 
 ## Running the tests
 
@@ -57,9 +57,9 @@ python -m unittest discover -s tests -v
   - `reMarkable/` — rendered reMarkable PDFs (skips typed-only notes)
   - `Markdown/` — clean `.md` notes and `assets/` page images
 - **Documentation site:** [.github/workflows/pages.yml](.github/workflows/pages.yml) publishes [`docs/`](docs/index.md) to GitHub Pages.
-- **Details:** See [Architecture & Troubleshooting](docs/architecture.md) for caching, privacy, and error fixes.
+- **Details:** See [architecture & troubleshooting](docs/architecture.md) for caching, privacy, and error fixes.
 
-## Built With
+## Built with
 
 - [Google Gemini](https://ai.google.dev/) — Handwriting, diagram, and form transcription
 - [Remarks](https://github.com/lucasrla/remarks) — reMarkable `.rmdoc` rendering and typed-text extraction

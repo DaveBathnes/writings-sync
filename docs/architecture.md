@@ -1,6 +1,6 @@
-# Architecture & Troubleshooting
+# Architecture & troubleshooting
 
-## How a Sync Run Works
+## How a sync run works
 
 `.github/workflows/sync.yml` runs `scripts/run_pipeline.py` in five steps:
 
@@ -10,7 +10,7 @@
 4. **`transcribe`** — Turns changed PDF pages into 144 DPI JPEGs and sends uncached pages to Gemini within your time/request budgets, checkpointing to GitHub every 5 notes.
 5. **`publish`** — Pushes final updates to your private GitHub repo, then uploads only files changed since `Markdown/.cloud-sync-state.json` via `rclone copy --files-from` (or full folders on first run / `force_publish: true`).
 
-## Caching & Privacy
+## Caching & privacy
 
 | Area | How it works |
 | :--- | :--- |
