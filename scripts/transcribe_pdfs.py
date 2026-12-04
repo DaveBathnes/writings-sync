@@ -860,6 +860,16 @@ def _error_status_code(error: Exception) -> int | None:
     return None
 
 
+def _is_credit_exhausted_error(error: Exception) -> bool:
+    """Return True when Gemini rejected the request due to depleted billing credits."""
+    if _error_status_code(error) == 402:
+        return True
+    message = str(error).lower()
+    return "prepayment credits are depleted" in message or (
+        "resource_exhausted" in message and "credit" in message
+    )
+
+
 def _save_deferred_progress(
     state: dict[str, Any],
     state_path: Path,
@@ -1051,18 +1061,31 @@ def _transcribe_pending_pdf(
                     state[cache_key] = _partial_cache_entry(
                         item, active_model, model_pages, complete=False
                     )
-                if not is_model_unavailable:
-                    write_json_atomic(state_path, state)
-                    raise
-
-                unavailable_models.add(active_model)
-                has_next_model = model_index + 1 < len(available)
                 page_label = (
                     f"pages {chunk[0][0]}-{chunk[-1][0]}"
                     if len(chunk) > 1
                     else f"page {chunk[0][0]}"
                 )
                 tag = obscure_name(cache_key)
+                if _is_credit_exhausted_error(error):
+                    _save_deferred_progress(
+                        state, state_path, active_sources, deferred_sources, item.source
+                    )
+                    append_private_log(
+                        state_path.parent / ".sync.log",
+                        f"[{tag}] Gemini credits depleted for {cache_key} {page_label}: {error}",
+                    )
+                    print(
+                        f"Gemini credits depleted for {item.source} [{tag}] {page_label}; "
+                        "saved completed pages and deferring remaining documents until credits are topped up."
+                    )
+                    return active_model, "abort"
+                if not is_model_unavailable:
+                    write_json_atomic(state_path, state)
+                    raise
+
+                unavailable_models.add(active_model)
+                has_next_model = model_index + 1 < len(available)
                 if has_next_model:
                     next_model = available[model_index + 1]
                     append_private_log(

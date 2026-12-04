@@ -1654,6 +1654,45 @@ class TranscriptionFormattingTests(unittest.TestCase):
             self.assertEqual(state["_daily_requests"]["count"], 2)
             self.assertEqual(state["_pending_sources"], ["Google Drive"])
 
+    def test_credit_exhaustion_402_defers_gracefully_without_crashing(self):
+        """Save completed work and exit cleanly when Gemini prepayment credits are depleted."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            google_drive = root / "GoogleDrive"
+            google_drive.mkdir()
+            (google_drive / "Note.pdf").write_bytes(b"note")
+            output = root / "Markdown"
+
+            class CreditError(RuntimeError):
+                status_code = 402
+
+            transcriber = Mock()
+            transcriber.transcribe_page.side_effect = CreditError(
+                "402 RESOURCE_EXHAUSTED: Your prepayment credits are depleted."
+            )
+            with (
+                patch(
+                    "scripts.transcribe_pdfs._render_pdf_pages",
+                    return_value=[root / "p1.jpg"],
+                ),
+                patch("scripts.transcribe_pdfs.GeminiTranscriber", return_value=transcriber),
+            ):
+                processed = transcribe_pdf_sources(
+                    google_drive,
+                    root / "reMarkable",
+                    None,
+                    output,
+                    "api-key",
+                    "gemini-4-carbon",
+                    include_remarkable=False,
+                    fallback_models=("gemini-4-hydrogen",),
+                )
+
+            self.assertEqual(processed, 0)
+            self.assertEqual(transcriber.transcribe_page.call_count, 1)
+            state = json.loads((output / ".transcription-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["_pending_sources"], ["Google Drive"])
+
 
 if __name__ == "__main__":
     unittest.main()
