@@ -863,5 +863,14 @@ class ConfigureSecretsTests(unittest.TestCase):
         )
 
 
+    @patch("builtins.input", return_value="writings-sync-output:My writings")
+    def test_google_drive_output_destination_strips_accidental_remote_prefix(self, _input):
+        """Avoid doubling the remote prefix if the user includes it in the folder prompt."""
+        self.assertEqual(
+            _ask_google_drive_output_destination(),
+            "writings-sync-output:My writings",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

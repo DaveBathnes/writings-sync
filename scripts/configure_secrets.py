@@ -734,15 +734,27 @@ def _google_drive_output_remote_name(remotes: set[str]) -> str:
     return remote_name
 
 
+def _strip_remote_prefix(folder: str, remote_name: str) -> str:
+    """Strip an accidental '<remote_name>:' prefix from a plain folder prompt."""
+    cleaned = folder.strip()
+    prefix = f"{remote_name}:"
+    if cleaned.casefold().startswith(prefix.casefold()):
+        cleaned = cleaned[len(prefix) :]
+    return cleaned.strip().strip("/")
+
+
 def _ask_google_drive_output_destination(
     remote_name: str = GOOGLE_DRIVE_OUTPUT_REMOTE,
 ) -> str:
     """Ask for an easy-to-understand folder path within the signed-in Drive."""
-    folder = input(
-        "Which Google Drive folder should receive the outputs? Enter its name or path "
-        "(for example, Writings); leave blank to use My Drive's top level: "
-    ).strip().strip("/")
-    if "\\" in folder or any(part in {".", ".."} for part in folder.split("/")):
+    folder = _strip_remote_prefix(
+        input(
+            "Which Google Drive folder should receive the outputs? Enter its name or path "
+            "(for example, Writings); leave blank to use My Drive's top level: "
+        ),
+        remote_name,
+    )
+    if "\\" in folder or ":" in folder or any(part in {".", ".."} for part in folder.split("/")):
         raise SetupError(
             "Enter a Google Drive folder name or path, such as Writings or Notes/Archive."
         )
@@ -754,14 +766,15 @@ def _ask_onedrive_output_destination(
 ) -> str:
     """Ask for an easy-to-understand folder path within OneDrive."""
     folder = (
-        input(
-            "Which OneDrive folder should receive the outputs? [Documents/Writings]: "
+        _strip_remote_prefix(
+            input(
+                "Which OneDrive folder should receive the outputs? [Documents/Writings]: "
+            ),
+            remote_name,
         )
-        .strip()
-        .strip("/")
         or "Documents/Writings"
     )
-    if "\\" in folder or any(part in {".", ".."} for part in folder.split("/")):
+    if "\\" in folder or ":" in folder or any(part in {".", ".."} for part in folder.split("/")):
         raise SetupError(
             "Enter a OneDrive folder name or path, such as Documents/Writings."
         )
