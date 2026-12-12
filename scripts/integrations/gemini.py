@@ -308,6 +308,10 @@ class TransientGeminiError(RuntimeError):
         self.defer_remaining = defer_remaining
 
 
+class EmptyGeminiResponseError(TransientGeminiError):
+    """Signal that Gemini returned an empty transcription response."""
+
+
 def _is_transient_gemini_error(error: Exception) -> bool:
     """Limit retries and resumable handling to transient service/network errors."""
     return (
@@ -375,7 +379,9 @@ class GeminiTranscriber:
                 )
                 text = (response.text or "").strip()
                 if not text:
-                    raise RuntimeError(f"Gemini returned no transcription for {label}")
+                    raise EmptyGeminiResponseError(
+                        f"Gemini returned no transcription for {label}"
+                    )
                 return text
             except Exception as error:
                 if not _is_transient_gemini_error(error):
@@ -401,7 +407,12 @@ class GeminiTranscriber:
                         defer_remaining=True,
                     ) from error
                 if attempt + 1 == GEMINI_MAX_ATTEMPTS:
-                    raise TransientGeminiError(
+                    error_cls = (
+                        EmptyGeminiResponseError
+                        if isinstance(error, EmptyGeminiResponseError)
+                        else TransientGeminiError
+                    )
+                    raise error_cls(
                         f"Gemini remained unavailable for {label} after "
                         f"{GEMINI_MAX_ATTEMPTS} attempts ({status}: {error_summary}).",
                         status_code,
@@ -486,15 +497,24 @@ class GeminiTranscriber:
                 )
             )
         label = f"pages {page_numbers[0]}-{page_numbers[-1]}"
-        raw_response = self._generate_with_retry(contents, label)
-        parsed = _parse_batch_response(raw_response, page_numbers)
+        try:
+            raw_response = self._generate_with_retry(contents, label)
+        except EmptyGeminiResponseError:
+            print(
+                f"Batch response for {label} was empty; "
+                "falling back to single-page requests."
+            )
+            parsed = None
+        else:
+            parsed = _parse_batch_response(raw_response, page_numbers)
+            if parsed is None:
+                print(
+                    f"Batch response for {label} did not match page delimiters; "
+                    "falling back to single-page requests."
+                )
         if parsed is not None:
             return parsed
 
-        print(
-            f"Batch response for {label} did not match page delimiters; "
-            "falling back to single-page requests."
-        )
         fallback: dict[int, str] = {}
         context = previous_context
         for page_number, image_path in pages:

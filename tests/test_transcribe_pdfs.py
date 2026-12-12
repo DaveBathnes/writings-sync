@@ -1192,6 +1192,49 @@ class TranscriptionFormattingTests(unittest.TestCase):
         self.assertEqual(models.generate_content.call_count, 3)
         self.assertEqual(results, {1: "Fallback page 1", 2: "Fallback page 2"})
 
+    @patch("scripts.integrations.gemini.time.sleep")
+    def test_empty_batch_response_falls_back_to_single_page_requests(self, _sleep):
+        """Fall back to single-page requests when a multi-page batch returns empty."""
+        genai_types = types.ModuleType("google.genai.types")
+        genai_types.Part = types.SimpleNamespace(
+            from_bytes=Mock(return_value="image-part")
+        )
+        genai_module = types.ModuleType("google.genai")
+        genai_module.types = genai_types
+        google_module = types.ModuleType("google")
+        google_module.__path__ = []
+        google_module.genai = genai_module
+
+        models = Mock()
+        models.generate_content.side_effect = [
+            types.SimpleNamespace(text=""),
+            types.SimpleNamespace(text=""),
+            types.SimpleNamespace(text=""),
+            types.SimpleNamespace(text=""),
+            types.SimpleNamespace(text=""),
+            types.SimpleNamespace(text="Single page 1"),
+            types.SimpleNamespace(text="Single page 2"),
+        ]
+        transcriber = GeminiTranscriber.__new__(GeminiTranscriber)
+        transcriber.client = types.SimpleNamespace(models=models)
+        transcriber.model = "gemini-4-carbon"
+        transcriber.request_interval_seconds = 0
+        transcriber._last_request_started_at = None
+        with tempfile.TemporaryDirectory() as temporary:
+            p1 = Path(temporary) / "page-001.jpg"
+            p2 = Path(temporary) / "page-002.jpg"
+            p1.write_bytes(b"img1")
+            p2.write_bytes(b"img2")
+            with patch.dict(
+                sys.modules, {"google": google_module, "google.genai": genai_module}
+            ):
+                results = transcriber.transcribe_pages(
+                    [(1, p1), (2, p2)], "Batch Note", "Google Drive"
+                )
+
+        self.assertEqual(models.generate_content.call_count, 7)
+        self.assertEqual(results, {1: "Single page 1", 2: "Single page 2"})
+
     def test_interleaves_remarkable_and_google_drive_pdfs_across_runs(self):
         """Alternate between sources so rate limits on one do not starve the other."""
         with tempfile.TemporaryDirectory() as temporary:
