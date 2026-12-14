@@ -26,6 +26,7 @@ if __package__:
         write_json_atomic,
     )
     from .integrations.gemini import (
+        EmptyGeminiResponseError,
         GeminiTranscriber,
         TransientGeminiError,
         _gemini_pages_per_batch,
@@ -44,6 +45,7 @@ else:
         write_json_atomic,
     )
     from integrations.gemini import (
+        EmptyGeminiResponseError,
         GeminiTranscriber,
         TransientGeminiError,
         _gemini_pages_per_batch,
@@ -1084,8 +1086,38 @@ def _transcribe_pending_pdf(
                     write_json_atomic(state_path, state)
                     raise
 
-                unavailable_models.add(active_model)
                 has_next_model = model_index + 1 < len(available)
+                if isinstance(error, EmptyGeminiResponseError):
+                    if has_next_model:
+                        next_model = available[model_index + 1]
+                        append_private_log(
+                            state_path.parent / ".sync.log",
+                            f"[{tag}] {active_model} returned empty for {cache_key} {page_label}; trying {next_model}",
+                        )
+                        print(
+                            f"Gemini model {active_model} returned empty for "
+                            f"{item.source} [{tag}] {page_label}; trying {next_model}."
+                        )
+                        model_failed = True
+                        break
+                    if len(chunk) == 1:
+                        append_private_log(
+                            state_path.parent / ".sync.log",
+                            f"[{tag}] Empty transcription on all models for {cache_key} {page_label}; treating page as blank",
+                        )
+                        print(
+                            f"Empty transcription on all models for {item.source} [{tag}] "
+                            f"{page_label}; treating page as blank."
+                        )
+                        model_pages[str(chunk[0][0])] = ""
+                        if active_model == target_model:
+                            state[cache_key] = _partial_cache_entry(
+                                item, active_model, model_pages, complete=False
+                            )
+                            write_json_atomic(state_path, state)
+                        continue
+
+                unavailable_models.add(active_model)
                 if has_next_model:
                     next_model = available[model_index + 1]
                     append_private_log(

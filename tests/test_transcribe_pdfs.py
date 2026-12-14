@@ -1208,10 +1208,6 @@ class TranscriptionFormattingTests(unittest.TestCase):
         models = Mock()
         models.generate_content.side_effect = [
             types.SimpleNamespace(text=""),
-            types.SimpleNamespace(text=""),
-            types.SimpleNamespace(text=""),
-            types.SimpleNamespace(text=""),
-            types.SimpleNamespace(text=""),
             types.SimpleNamespace(text="Single page 1"),
             types.SimpleNamespace(text="Single page 2"),
         ]
@@ -1232,7 +1228,7 @@ class TranscriptionFormattingTests(unittest.TestCase):
                     [(1, p1), (2, p2)], "Batch Note", "Google Drive"
                 )
 
-        self.assertEqual(models.generate_content.call_count, 7)
+        self.assertEqual(models.generate_content.call_count, 3)
         self.assertEqual(results, {1: "Single page 1", 2: "Single page 2"})
 
     def test_interleaves_remarkable_and_google_drive_pdfs_across_runs(self):
@@ -1735,6 +1731,52 @@ class TranscriptionFormattingTests(unittest.TestCase):
             self.assertEqual(transcriber.transcribe_page.call_count, 1)
             state = json.loads((output / ".transcription-state.json").read_text(encoding="utf-8"))
             self.assertEqual(state["_pending_sources"], ["Google Drive"])
+
+    def test_empty_single_page_across_all_tiers_records_blank_and_completes_note(self):
+        """Treat a blank/unreadable page as empty once all tiers return empty."""
+        from scripts.integrations.gemini import EmptyGeminiResponseError
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            google_drive = root / "GoogleDrive"
+            google_drive.mkdir()
+            (google_drive / "Note.pdf").write_bytes(b"note")
+            output = root / "Markdown"
+
+            primary = Mock()
+            primary.transcribe_page.side_effect = [
+                "First page.",
+                EmptyGeminiResponseError("empty p2"),
+            ]
+            fallback = Mock()
+            fallback.transcribe_page.side_effect = [
+                "First page.",
+                EmptyGeminiResponseError("empty p2"),
+            ]
+            with (
+                patch(
+                    "scripts.transcribe_pdfs._render_pdf_pages",
+                    return_value=[root / "p1.jpg", root / "p2.jpg"],
+                ),
+                patch(
+                    "scripts.transcribe_pdfs.GeminiTranscriber",
+                    side_effect=[primary, fallback],
+                ),
+            ):
+                processed = transcribe_pdf_sources(
+                    google_drive,
+                    root / "reMarkable",
+                    None,
+                    output,
+                    "api-key",
+                    "gemini-4-carbon",
+                    include_remarkable=False,
+                    fallback_models=("gemini-4-hydrogen",),
+                )
+
+            self.assertEqual(processed, 1)
+            note = (output / "Google Drive" / "Note.md").read_text(encoding="utf-8")
+            self.assertIn("First page.", note)
 
 
 if __name__ == "__main__":

@@ -386,6 +386,15 @@ class GeminiTranscriber:
             except Exception as error:
                 if not _is_transient_gemini_error(error):
                     raise
+                if isinstance(error, EmptyGeminiResponseError):
+                    if label.startswith("pages ") or attempt >= 1:
+                        raise
+                    print(
+                        f"Gemini returned an empty response for {label} "
+                        f"(attempt {attempt + 1}/2); retrying in 2 seconds."
+                    )
+                    time.sleep(2.0)
+                    continue
                 status_code = _gemini_status_code(error)
                 error_summary = _gemini_error_summary(error)
                 status = (
